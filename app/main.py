@@ -1,0 +1,163 @@
+from nicegui import ui
+import plotly.graph_objects as go
+from portfolio import Portfolio, df_transactions
+import pandas as pd
+
+class Dashboard:
+    def __init__(self):
+        self.portfolio = Portfolio(df_transactions)
+        self.df_history = self.portfolio.get_portfolio_history()
+        self.composition = self.portfolio.get_current_composition()
+        self.latest = self.df_history.iloc[-1]
+        self.selected_days = 30
+        self.chart_mode = 'all'
+        self.selected_ticker = self.portfolio.tickers[0] if self.portfolio.tickers else None
+
+    ### ---Widgets methods--- ###
+
+    def build_kpi_cards(self):
+        with ui.row().classes('w-auto gap-4 mb-4'):
+            with ui.card().classes('w-64 bg-slate-800 text-white'):
+                ui.label('Wartość Portfela').classes('text-sm text-gray-400')
+                ui.label(f"{self.latest['portfolio_value']:.2f} PLN").classes('text-2xl font-bold')
+
+            with ui.card().classes('w-64 bg-slate-800 text-white'):
+                ui.label('Zainwestowany Kapitał').classes('text-sm text-gray-400')
+                ui.label(f"{self.latest['invested_capital']:.2f} PLN").classes('text-2xl font-bold')
+
+            with ui.card().classes('w-64 bg-slate-800 text-white'):
+                ui.label('Zysk / Strata').classes('text-sm text-gray-400')
+                profit_percentage = (self.latest['profit'] / self.latest['invested_capital'] * 100) if self.latest['invested_capital'] != 0 else 0
+                if self.latest['profit'] < 0:
+                    profit_loss_color = 'text-red-400'
+                else:
+                    profit_loss_color = 'text-green-400'
+                ui.label(f"{self.latest['profit']:.2f} ({profit_percentage:.2f}%)").classes(f'text-2xl font-bold {profit_loss_color}')
+
+            with ui.card().classes('w-64 bg-slate-800 text-white'):
+                ui.label('Dostępne Środki').classes('text-sm text-gray-400')
+                ui.label(f"{self.latest['available_funds']:.2f} PLN").classes('text-2xl font-bold')
+
+    @ui.refreshable
+    def build_pie_chart(self):
+        muted_colors = [
+            '#60a5fa', '#34d399', '#fbbf24', '#f87171', '#a78bfa',
+            '#f472b6', '#2dd4bf', '#818cf8', '#e879f9', '#fb923c',
+            '#4ade80', '#94a3b8', '#a3e635', '#38bdf8', '#fb7185',
+            '#c084fc', '#5eead4', '#fca5a5', '#d8b4fe', '#fde047',
+            '#64748b', '#71717a'
+        ]
+        fig_pie = go.Figure(data=[go.Pie(
+            labels=self.composition['ticker'],
+            values=self.composition['value'],
+            marker=dict(colors=muted_colors, line=dict(color='#1e293b', width=2))
+        )])
+        fig_pie.update_layout(margin=dict(t=0, b=0, l=0, r=0), template='plotly_dark')
+        ui.plotly(fig_pie).classes('w-auto h-96')
+
+    @ui.refreshable
+    def build_main_chart(self):
+        max_date = self.df_history['date'].max()
+        start_date = max_date - pd.Timedelta(days=self.selected_days)
+        df_filtered = self.df_history[self.df_history['date'] >= start_date]
+        fig = go.Figure()
+        if self.chart_mode == 'all':
+            min_yaxis = 0 if df_filtered['portfolio_value'].min() >= 0 else (df_filtered['portfolio_value'].min() * 1.15)
+            max_yaxis = (df_filtered['portfolio_value'].max() * 1.2) if df_filtered['portfolio_value'].max() >= df_filtered['invested_capital'].max() else (df_filtered['invested_capital'].max() * 1.15)
+            fig.add_trace(go.Bar(
+                x=df_filtered['date'],
+                y=df_filtered['portfolio_value'],
+                hovertemplate='%{y:.2f} PLN',
+                name='Wartość',
+                marker_color=['green' if p >= 0 else 'red' for p in df_filtered['profit']]
+            ))
+            fig.add_trace(go.Scatter(
+                x=df_filtered['date'],
+                y=df_filtered['invested_capital'],
+                hovertemplate='%{y:.2f} PLN',
+                mode='lines',
+                name='Kapitał',
+                marker_color='lightgray'
+            ))
+            fig.update_yaxes(range=[min_yaxis, max_yaxis], tickformat=".2f")
+            fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), barmode='stack', template='plotly_dark')
+        elif self.chart_mode == 'profit':
+            min_yaxis = 0 if df_filtered['profit'].min() >= 0 else (df_filtered['profit'].min() * 1.15)
+            max_yaxis = (df_filtered['profit'].max() * 1.2)
+            fig.add_trace(go.Bar(
+                x=df_filtered['date'],
+                y=df_filtered['profit'],
+                hovertemplate='%{y:.2f} PLN',
+                name='Zysk / Strata',
+                marker_color=['green' if p >= 0 else 'red' for p in df_filtered['profit']]
+            ))
+            fig.add_trace(go.Scatter(
+                x=df_filtered['date'],
+                y=df_filtered['profit'],
+                hovertemplate='%{y:.2f} PLN',
+                mode='lines',
+                name='Zysk / Strata',
+                marker_color='lightgray'
+            ))
+            fig.update_yaxes(range=[min_yaxis, max_yaxis], tickformat=".2f")
+            fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template='plotly_dark')
+        ui.plotly(fig).classes('w-full h-96')
+
+    def build_chart_days_controls(self):
+        with ui.row().classes('w-auto gap-4 mb-4'):
+            ui.select(value=self.selected_days, options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 9999: 'All'},
+                      on_change=lambda e: self._handel_days_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+
+    def build_chart_mode_controls(self):
+        with ui.row().classes('w-auto gap-4 mb-4'):
+            ui.select(value=self.chart_mode, options={'all': 'Całość', 'profit': 'Zysk / Strata'},
+                      on_change=lambda e: self._handel_chart_mode_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+
+    def build_ticker_selection_controls(self):
+        with ui.row().classes('w-auto gap-4 mb-4'):
+            ui.select(value=self.selected_ticker, options=self.portfolio.tickers,
+                      on_change=lambda e: self._handel_ticker_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+
+    def build(self):
+        ui.add_head_html('<style>.q-field__native { justify-content: center; }</style>')
+        
+        with ui.tabs().classes('w-full') as tabs:
+            tab_general = ui.tab('Ogólne')
+            tab_details = ui.tab('Szczegóły')
+
+        with ui.tab_panels(tabs, value=tab_general).classes('w-full bg-transparent'):
+            with ui.tab_panel(tab_general):
+                with ui.row().classes('w-full justify-between'):
+                    self.build_kpi_cards()
+                    self.build_pie_chart()
+                with ui.row().classes('w-full justify-between'):
+                    with ui.column().classes('gap-2'):
+                        self.build_chart_days_controls()
+                        self.build_chart_mode_controls()
+                    with ui.element('div').classes('grow'):
+                        self.build_main_chart()
+
+            with ui.tab_panel(tab_details):
+                with ui.row().classes('w-full justify-between'):
+                    with ui.element('div').classes('w-full'):
+                        self.build_ticker_selection_controls()
+                ui.label('Tutaj wstawimy najlepsze/najgorsze transakcje i wykresy pojedynczych spółek.').classes('text-gray-400')
+
+    ### ---Helper methods--- ###
+
+    def _handel_days_selection(self, days):
+        self.selected_days = days
+        self.build_main_chart.refresh()
+
+    def _handel_chart_mode_selection(self, mode):
+        self.chart_mode = mode
+        self.build_main_chart.refresh()
+
+    def _handel_ticker_selection(self, ticker):
+        self.selected_ticker = ticker
+        # Here you can add logic to update the details view based on the selected ticker
+
+if __name__ in {"__main__", "__mp_main__"}:
+    dashboard = Dashboard()
+    dashboard.build()
+    ui.run(title='StockFlow', port=8080, dark=True, reload=False)
