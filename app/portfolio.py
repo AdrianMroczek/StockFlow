@@ -57,8 +57,14 @@ class Portfolio:
     def get_ticker_history_ohlc(self, ticker):
         if ticker not in self.tickers:
             raise ValueError(f"Ticker '{ticker}' not found in the portfolio.")
-        ohlc_data = yf.download(ticker, start=self.start_date, progress=False)
+        ohlc_data = yf.download(ticker, period="5y", progress=False)
+        if isinstance(ohlc_data.columns, pd.MultiIndex):
+            ohlc_data = ohlc_data.xs(ticker, axis=1, level=1)
         ohlc_data.index = ohlc_data.index.tz_localize(None)
+        ohlc_data['Close'] = ohlc_data['Close'].ffill().bfill()
+        for col in ['Open', 'High', 'Low']:
+            ohlc_data[col] = ohlc_data[col].fillna(ohlc_data['Close'])
+
         return ohlc_data
 
     def get_portfolio_history(self):

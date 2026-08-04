@@ -103,59 +103,115 @@ class Dashboard:
             fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template='plotly_dark')
         ui.plotly(fig).classes('w-full h-96')
 
-    def build_chart_days_controls(self):
+    @ui.refreshable
+    def build_ticker_details_chart(self):
+        if self.selected_ticker is None:
+            return
+        df_ticker_details = self.portfolio.get_ticker_history_ohlc(self.selected_ticker)
+        max_date = df_ticker_details.index.max()
+        start_date = max_date - pd.Timedelta(days=self.selected_days)
+        for window in [12, 50, 100, 200]:
+            df_ticker_details[f'SMA{window}'] = df_ticker_details['Close'].rolling(window=window).mean()
+        df_filtered = df_ticker_details[df_ticker_details.index >= start_date]
+        fig = go.Figure()
+        fig.add_trace(go.Candlestick(
+            x=df_filtered.index,
+            open=df_filtered['Open'],
+            high=df_filtered['High'],
+            low=df_filtered['Low'],
+            close=df_filtered['Close'],
+            name=self.selected_ticker
+        ))
+        for window, color in [(12, 'blue'), (50, 'yellow'), (100, 'white'), (200, 'orange')]:
+            fig.add_trace(go.Scatter(
+                x=df_filtered.index,
+                y=df_filtered[f'SMA{window}'],
+                mode='lines',
+                name=f'SMA {window}',
+                line=dict(width=2, color=color)
+            ))
+        fig.add_trace(go.Scatter(
+            x=df_filtered.index,
+            y=df_filtered['Close'],
+            mode='lines',
+            name='Close Price',
+            line=dict(width=2, color='green')
+        ))
+        fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template='plotly_dark')
+        ui.plotly(fig).classes('w-full h-96')
+
+    def build_main_chart_days_controls(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
             ui.select(value=self.selected_days, options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 9999: 'All'},
-                      on_change=lambda e: self._handel_days_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+                      on_change=lambda e: self._handle_main_chart_days_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+
+    def build_details_chart_days_controls(self):
+        with ui.row().classes('w-auto gap-4 mb-4'):
+            ui.select(value=self.selected_days, options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 1095: '3y', 1826: '5y'},
+                      on_change=lambda e: self._handle_details_chart_days_selection(e.value)).classes('w-32 bg-slate-700 text-white')
 
     def build_chart_mode_controls(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
             ui.select(value=self.chart_mode, options={'all': 'Całość', 'profit': 'Zysk / Strata'},
-                      on_change=lambda e: self._handel_chart_mode_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+                      on_change=lambda e: self._handle_chart_mode_selection(e.value)).classes('w-32 bg-slate-700 text-white')
 
     def build_ticker_selection_controls(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
             ui.select(value=self.selected_ticker, options=self.portfolio.tickers,
-                      on_change=lambda e: self._handel_ticker_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+                      on_change=lambda e: self._handle_ticker_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+
+    ### ---Helper methods--- ###
+
+    def _handle_main_chart_days_selection(self, days):
+        self.selected_days = days
+        self.build_main_chart.refresh()
+
+    def _handle_details_chart_days_selection(self, days):
+        self.selected_days = days
+        self.build_ticker_details_chart.refresh()
+
+    def _handle_chart_mode_selection(self, mode):
+        self.chart_mode = mode
+        self.build_main_chart.refresh()
+
+    def _handle_ticker_selection(self, ticker):
+        self.selected_ticker = ticker
+        self.build_ticker_details_chart.refresh()
+
+    ### ---Build UI--- ###
 
     def build(self):
         ui.add_head_html('<style>.q-field__native { justify-content: center; }</style>')
-        
+
         with ui.tabs().classes('w-full') as tabs:
             tab_general = ui.tab('Ogólne')
             tab_details = ui.tab('Szczegóły')
+            tab_data_settings = ui.tab('Dane i Ustawienia')
 
         with ui.tab_panels(tabs, value=tab_general).classes('w-full bg-transparent'):
             with ui.tab_panel(tab_general):
-                with ui.row().classes('w-full justify-between'):
+                with ui.row().classes('w-full justify-between flex-nowrap'):
                     self.build_kpi_cards()
                     self.build_pie_chart()
-                with ui.row().classes('w-full justify-between'):
+                with ui.row().classes('w-full justify-between flex-nowrap'):
                     with ui.column().classes('gap-2'):
-                        self.build_chart_days_controls()
+                        self.build_main_chart_days_controls()
                         self.build_chart_mode_controls()
                     with ui.element('div').classes('grow'):
                         self.build_main_chart()
 
             with ui.tab_panel(tab_details):
-                with ui.row().classes('w-full justify-between'):
-                    with ui.element('div').classes('w-full'):
+                with ui.row().classes('w-full justify-between flex-nowrap'):
+                    with ui.column().classes('gap-2'):
                         self.build_ticker_selection_controls()
-                ui.label('Tutaj wstawimy najlepsze/najgorsze transakcje i wykresy pojedynczych spółek.').classes('text-gray-400')
+                        self.build_details_chart_days_controls()
+                    with ui.element('div').classes('grow'):
+                        self.build_ticker_details_chart()
+                ui.label('Tutaj wstawimy najlepsze/najgorsze transakcje i wykresy pojedynczych spółek.').classes(
+                    'text-gray-400')
 
-    ### ---Helper methods--- ###
-
-    def _handel_days_selection(self, days):
-        self.selected_days = days
-        self.build_main_chart.refresh()
-
-    def _handel_chart_mode_selection(self, mode):
-        self.chart_mode = mode
-        self.build_main_chart.refresh()
-
-    def _handel_ticker_selection(self, ticker):
-        self.selected_ticker = ticker
-        # Here you can add logic to update the details view based on the selected ticker
+            with ui.tab_panel(tab_data_settings):
+                ui.label('Tutaj wstawimy ustawienia i dane portfela.').classes('text-gray-400')
 
 if __name__ in {"__main__", "__mp_main__"}:
     dashboard = Dashboard()
