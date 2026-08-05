@@ -1,6 +1,7 @@
 from nicegui import ui
 import plotly.graph_objects as go
 from portfolio import Portfolio, df_transactions
+from database import add_transactions, get_all_transactions
 import pandas as pd
 
 class Dashboard:
@@ -15,6 +16,7 @@ class Dashboard:
 
     ### ---Widgets methods--- ###
 
+    @ui.refreshable
     def build_kpi_cards(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
             with ui.card().classes('w-64 bg-slate-800 text-white'):
@@ -168,6 +170,30 @@ class Dashboard:
                 ui.label('Najgorsze Transakcje').classes('text-lg font-bold mb-2')
                 ui.table.from_pandas(worst_three).classes('w-full bg-slate-800 text-red')
 
+    def build_insert_transaction_form(self):
+        with ui.card().classes('w-auto bg-slate-800 text-white'):
+            ui.label('Dodaj Transakcję').classes('text-lg font-bold mb-2')
+            with ui.row().classes('w-auto gap-4'):
+                with ui.column().classes('gap-4'):
+                    date_input = ui.date().props('outlined')
+                with ui.column().classes('gap-4'):
+                    ticker_input = ui.input(label='Ticker').props('outlined')
+                    type_input = ui.select(label='Typ', options=['BUY', 'SELL', 'DIVIDEND', 'DEPOSIT', 'WITHDRAW']).props('outlined')
+                    shares_input = ui.number(label='Ilość', precision=2).props('outlined')
+                    ui.button('Dodaj', on_click=lambda: self._handle_insert_transaction(
+                        date_input.value,
+                        ticker_input.value,
+                        type_input.value,
+                        shares_input.value,
+                        price_input.value,
+                        currency_input.value,
+                        commission_input.value
+                    )).classes('bg-blue-500 text-white')
+                with ui.column().classes('gap-4'):
+                    currency_input = ui.input(label='Waluta', value='PLN').props('outlined')
+                    price_input = ui.number(label='Cena', precision=2).props('outlined')
+                    commission_input = ui.number(label='Prowizja', precision=2).props('outlined')
+
     def build_main_chart_days_controls(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
             ui.select(value=self.selected_days, options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 9999: 'All'},
@@ -207,6 +233,22 @@ class Dashboard:
         self.build_ticker_details_chart.refresh()
         self.build_transactions_table.refresh()
 
+    def _handle_insert_transaction(self, date_input, ticker_input, type_input, shares_input, price_input, currency_input, commission_input):
+        add_transactions(date_input, ticker_input, type_input, shares_input, price_input, currency_input, commission_input)
+        self.portfolio = Portfolio(get_all_transactions())
+        self.df_history = self.portfolio.get_portfolio_history()
+        self.composition = self.portfolio.get_current_composition()
+        self.latest = self.df_history.iloc[-1]
+
+        self.build_kpi_cards.refresh()
+        self.build_pie_chart.refresh()
+        self.build_main_chart.refresh()
+        self.build_ticker_details_chart.refresh()
+        self.build_transactions_table.refresh()
+        self.build_best_worst_transactions.refresh()
+
+        ui.notify('Transakcja została pomyślnie dodana!', color='green')
+
     ### ---Build UI--- ###
 
     def build(self):
@@ -243,6 +285,7 @@ class Dashboard:
 
 
             with ui.tab_panel(tab_data_settings):
+                self.build_insert_transaction_form()
                 ui.label('Tutaj wstawimy ustawienia i dane portfela.').classes('text-gray-400')
 
 if __name__ in {"__main__", "__mp_main__"}:
