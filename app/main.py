@@ -62,7 +62,7 @@ class Dashboard:
         df_filtered = self.df_history[self.df_history['date'] >= start_date]
         fig = go.Figure()
         if self.chart_mode == 'all':
-            min_yaxis = 0 if df_filtered['portfolio_value'].min() >= 0 else (df_filtered['portfolio_value'].min() * 1.15)
+            min_yaxis = (df_filtered['portfolio_value'].min() * 0.4) if df_filtered['portfolio_value'].min() >= 0 else (df_filtered['portfolio_value'].min() * 1.15)
             max_yaxis = (df_filtered['portfolio_value'].max() * 1.2) if df_filtered['portfolio_value'].max() >= df_filtered['invested_capital'].max() else (df_filtered['invested_capital'].max() * 1.15)
             fig.add_trace(go.Bar(
                 x=df_filtered['date'],
@@ -140,6 +140,34 @@ class Dashboard:
         fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template='plotly_dark')
         ui.plotly(fig).classes('w-full h-96')
 
+    @ui.refreshable
+    def build_transactions_table(self):
+        if self.selected_ticker is None:
+            return
+        df_filtered = self.portfolio.transactions[self.portfolio.transactions['ticker'] == self.selected_ticker]
+        df_filtered['value'] = df_filtered['shares'] * df_filtered['price']
+        df_display = df_filtered[['date', 'type', 'ticker', 'shares', 'price', 'commission', 'value']]
+        df_display = df_display.rename(columns={'date': 'Data', 'type': 'Typ', 'ticker': 'Ticker', 'shares': 'Ilość', 'price': 'Cena', 'commission': 'Prowizja', 'value': 'Wartość'})
+        ui.table.from_pandas(df_display).classes('w-full bg-slate-800 text-white')
+
+    @ui.refreshable
+    def build_best_worst_transactions(self):
+        ranking = self.portfolio.get_trades_profit_loss_ranking()
+        if ranking.empty:
+            ui.label('Brak zamkniętych transakcji.').classes('text-gray-400')
+            return
+        ranking['profit_loss'] = ranking['profit_loss'].round(2)
+        ranking = ranking.rename(columns={'ticker': 'Ticker', 'profit_loss': 'Zysk / Strata'})
+        best_three = ranking.head(3)
+        worst_three = ranking.tail(3)
+        with ui.row().classes('w-full gap-4'):
+            with ui.card().classes('w-64 bg-slate-800 text-white'):
+                ui.label('Najlepsze Transakcje').classes('text-lg font-bold mb-2')
+                ui.table.from_pandas(best_three).classes('w-full bg-slate-800 text-green')
+            with ui.card().classes('w-64 bg-slate-800 text-white'):
+                ui.label('Najgorsze Transakcje').classes('text-lg font-bold mb-2')
+                ui.table.from_pandas(worst_three).classes('w-full bg-slate-800 text-red')
+
     def build_main_chart_days_controls(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
             ui.select(value=self.selected_days, options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 9999: 'All'},
@@ -177,6 +205,7 @@ class Dashboard:
     def _handle_ticker_selection(self, ticker):
         self.selected_ticker = ticker
         self.build_ticker_details_chart.refresh()
+        self.build_transactions_table.refresh()
 
     ### ---Build UI--- ###
 
@@ -207,8 +236,11 @@ class Dashboard:
                         self.build_details_chart_days_controls()
                     with ui.element('div').classes('grow'):
                         self.build_ticker_details_chart()
-                ui.label('Tutaj wstawimy najlepsze/najgorsze transakcje i wykresy pojedynczych spółek.').classes(
-                    'text-gray-400')
+                with ui.row().classes('w-full justify-between flex-nowrap'):
+                    self.build_transactions_table()
+                with ui.row().classes('w-full justify-between flex-nowrap'):
+                    self.build_best_worst_transactions()
+
 
             with ui.tab_panel(tab_data_settings):
                 ui.label('Tutaj wstawimy ustawienia i dane portfela.').classes('text-gray-400')

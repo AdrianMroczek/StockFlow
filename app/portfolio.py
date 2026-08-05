@@ -54,6 +54,42 @@ class Portfolio:
         available_funds = available_cash.cumsum()
         return available_funds
 
+    def _get_sold_tickers(self):
+        sold_tickers = self.transactions[self.transactions['type'] == 'SELL']['ticker'].unique().tolist()
+        return sold_tickers
+
+    def _get_average_buy_price(self, ticker):
+        buys = self.transactions[(self.transactions['ticker'] == ticker) & (self.transactions['type'] == 'BUY')]
+        if not buys.empty:
+            total_cost = (buys['shares'] * buys['price']).sum() + buys['commission'].sum()
+            total_shares = buys['shares'].sum()
+            return total_cost / total_shares if total_shares > 0 else 0.0
+        return 0.0
+
+    def _get_profit_loss(self, ticker):
+        if ticker not in self.tickers:
+            raise ValueError(f"Ticker '{ticker}' not found in the portfolio.")
+        avg_buy_price = self._get_average_buy_price(ticker)
+        sells = self.transactions[(self.transactions['ticker'] == ticker) & (self.transactions['type'] == 'SELL')]
+        net_profit_loss = 0
+        for _, sell_row in sells.iterrows():
+            sell_value = sell_row['shares'] * sell_row['price'] - sell_row['commission']
+            sold_shares = sell_row['shares']
+            net_profit_loss += sell_value - (sold_shares * avg_buy_price)
+        return net_profit_loss
+
+    def get_trades_profit_loss_ranking(self):
+        closed_trades = self._get_sold_tickers()
+        if not closed_trades:
+            return pd.DataFrame(columns=['ticker', 'profit_loss'])
+        trades_profit_loss = []
+        for ticker in closed_trades:
+            profit_loss = self._get_profit_loss(ticker)
+            trades_profit_loss.append({'ticker': ticker, 'profit_loss': profit_loss})
+        trades_profit_loss_df = pd.DataFrame(trades_profit_loss)
+        trades_profit_loss_df = trades_profit_loss_df.sort_values(by='profit_loss', ascending=False).reset_index(drop=True)
+        return trades_profit_loss_df
+
     def get_ticker_history_ohlc(self, ticker):
         if ticker not in self.tickers:
             raise ValueError(f"Ticker '{ticker}' not found in the portfolio.")
