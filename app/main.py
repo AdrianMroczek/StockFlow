@@ -1,8 +1,9 @@
 from nicegui import ui
 import plotly.graph_objects as go
 from portfolio import Portfolio, df_transactions
-from database import add_transactions, get_all_transactions
+from database import add_transactions, get_all_transactions, add_transactions_df
 import pandas as pd
+import io
 
 class Dashboard:
     def __init__(self):
@@ -175,11 +176,15 @@ class Dashboard:
             ui.label('Dodaj Transakcję').classes('text-lg font-bold mb-2')
             with ui.row().classes('w-auto gap-4'):
                 with ui.column().classes('gap-4'):
-                    date_input = ui.date().props('outlined')
+                    date_input = ui.date().props('outlined color=blue-grey-9').classes('bg-slate-800')
                 with ui.column().classes('gap-4'):
-                    ticker_input = ui.input(label='Ticker').props('outlined')
-                    type_input = ui.select(label='Typ', options=['BUY', 'SELL', 'DIVIDEND', 'DEPOSIT', 'WITHDRAW']).props('outlined')
-                    shares_input = ui.number(label='Ilość', precision=2).props('outlined')
+                    ticker_input = ui.input(label='Ticker').props('outlined').classes('bg-slate-800')
+                    type_input = ui.select(label='Typ', options=['BUY', 'SELL', 'DIVIDEND', 'DEPOSIT', 'WITHDRAW']).props('outlined').classes('bg-slate-800')
+                    shares_input = ui.number(label='Ilość', precision=2).props('outlined').classes('bg-slate-800')
+                with ui.column().classes('gap-4'):
+                    currency_input = ui.input(label='Waluta', value='PLN').props('outlined')
+                    price_input = ui.number(label='Cena', precision=2).props('outlined')
+                    commission_input = ui.number(label='Prowizja', precision=2).props('outlined')
                     ui.button('Dodaj', on_click=lambda: self._handle_insert_transaction(
                         date_input.value,
                         ticker_input.value,
@@ -188,11 +193,12 @@ class Dashboard:
                         price_input.value,
                         currency_input.value,
                         commission_input.value
-                    )).classes('bg-blue-500 text-white')
-                with ui.column().classes('gap-4'):
-                    currency_input = ui.input(label='Waluta', value='PLN').props('outlined')
-                    price_input = ui.number(label='Cena', precision=2).props('outlined')
-                    commission_input = ui.number(label='Prowizja', precision=2).props('outlined')
+                    ), color='blue-grey-9').classes('text-white')
+
+    def build_csv_upload_form(self):
+        with ui.card().classes('w-96 bg-slate-800 text-white mt-4'):
+            ui.label('Wgraj Transakcje z CSV').classes('text-lg font-bold mb-2')
+            ui.upload(on_upload=self._handle_csv_upload, auto_upload=True).classes('max-w-full').props('color=blue-grey-9 text-white')
 
     def build_main_chart_days_controls(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
@@ -213,6 +219,10 @@ class Dashboard:
         with ui.row().classes('w-auto gap-4 mb-4'):
             ui.select(value=self.selected_ticker, options=self.portfolio.tickers,
                       on_change=lambda e: self._handle_ticker_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+
+    def build_refresh_button(self):
+        with ui.row().classes('w-auto gap-4 mb-4'):
+            ui.button('Odśwież', on_click=self._handle_refresh, color='blue-grey-9').classes('text-white')
 
     ### ---Helper methods--- ###
 
@@ -249,6 +259,40 @@ class Dashboard:
 
         ui.notify('Transakcja została pomyślnie dodana!', color='green')
 
+    def _handle_refresh(self):
+        self.portfolio = Portfolio(get_all_transactions())
+        self.df_history = self.portfolio.get_portfolio_history()
+        self.composition = self.portfolio.get_current_composition()
+        self.latest = self.df_history.iloc[-1]
+
+        self.build_kpi_cards.refresh()
+        self.build_pie_chart.refresh()
+        self.build_main_chart.refresh()
+        self.build_ticker_details_chart.refresh()
+        self.build_transactions_table.refresh()
+        self.build_best_worst_transactions.refresh()
+
+        ui.notify('Dane portfela zostały odświeżone!', color='green')
+
+    def _handle_csv_upload(self, e):
+        import io
+        df = pd.read_csv(io.BytesIO(e.content))
+        add_transactions_df(df)
+
+        self.portfolio = Portfolio(get_all_transactions())
+        self.df_history = self.portfolio.get_portfolio_history()
+        self.composition = self.portfolio.get_current_composition()
+        self.latest = self.df_history.iloc[-1]
+
+        self.build_kpi_cards.refresh()
+        self.build_pie_chart.refresh()
+        self.build_main_chart.refresh()
+        self.build_ticker_details_chart.refresh()
+        self.build_transactions_table.refresh()
+        self.build_best_worst_transactions.refresh()
+
+        ui.notify('Transakcje z pliku CSV zostały pomyślnie dodane!', color='green')
+
     ### ---Build UI--- ###
 
     def build(self):
@@ -283,10 +327,11 @@ class Dashboard:
                 with ui.row().classes('w-full justify-between flex-nowrap'):
                     self.build_best_worst_transactions()
 
-
             with ui.tab_panel(tab_data_settings):
-                self.build_insert_transaction_form()
-                ui.label('Tutaj wstawimy ustawienia i dane portfela.').classes('text-gray-400')
+                with ui.row().classes('w-full flex-nowrap'):
+                    self.build_insert_transaction_form()
+                    self.build_csv_upload_form()
+                    self.build_refresh_button()
 
 if __name__ in {"__main__", "__mp_main__"}:
     dashboard = Dashboard()
