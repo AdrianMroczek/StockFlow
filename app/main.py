@@ -7,13 +7,32 @@ import pandas as pd
 
 class Dashboard:
     def __init__(self):
+        self._update_state(refresh_ui=False)
+        self.selected_days = 30
+        self.chart_mode = 'all'
+
+    def _update_state(self, refresh_ui=True):
         self.portfolio = Portfolio(get_all_transactions())
         self.df_history = self.portfolio.get_portfolio_history()
         self.composition = self.portfolio.get_current_composition()
-        self.latest = self.df_history.iloc[-1] if not self.df_history.empty else {'portfolio_value': 0.0, 'invested_capital': 0.0, 'profit': 0.0, 'available_funds': 0.0}
-        self.selected_days = 30
-        self.chart_mode = 'all'
-        self.selected_ticker = self.portfolio.tickers[0] if self.portfolio.tickers else None
+        self.latest = self.df_history.iloc[-1] if not self.df_history.empty else {
+            'portfolio_value': 0.0,
+            'invested_capital': 0.0,
+            'profit': 0.0,
+            'available_funds': 0.0
+        }
+        if self.portfolio.tickers and (not hasattr(self, 'selected_ticker') or self.selected_ticker is None or self.selected_ticker not in self.portfolio.tickers):
+            self.selected_ticker = self.portfolio.tickers[0]
+        elif not self.portfolio.tickers:
+            self.selected_ticker = None
+        if refresh_ui:
+            self.build_kpi_cards.refresh()
+            self.build_pie_chart.refresh()
+            self.build_main_chart.refresh()
+            self.build_ticker_selection_controls.refresh()
+            self.build_ticker_details_chart.refresh()
+            self.build_transactions_table.refresh()
+            self.build_best_worst_transactions.refresh()
 
     ### ---Widgets methods--- ###
 
@@ -31,11 +50,9 @@ class Dashboard:
             with ui.card().classes('w-64 bg-slate-800 text-white'):
                 ui.label('Zysk / Strata').classes('text-sm text-gray-400')
                 profit_percentage = (self.latest['profit'] / self.latest['invested_capital'] * 100) if self.latest['invested_capital'] != 0 else 0
-                if self.latest['profit'] < 0:
-                    profit_loss_color = 'text-red-400'
-                else:
-                    profit_loss_color = 'text-green-400'
-                ui.label(f"{self.latest['profit']:.2f} ({profit_percentage:.2f}%)").classes(f'text-2xl font-bold {profit_loss_color}')
+                profit_loss_color = 'text-red-400' if self.latest['profit'] < 0 else 'text-green-400'
+                ui.label(f"{self.latest['profit']:.2f} ({profit_percentage:.2f}%)").classes(
+                    f'text-2xl font-bold {profit_loss_color}')
 
             with ui.card().classes('w-64 bg-slate-800 text-white'):
                 ui.label('Dostępne Środki').classes('text-sm text-gray-400')
@@ -43,6 +60,10 @@ class Dashboard:
 
     @ui.refreshable
     def build_pie_chart(self):
+        if self.composition.empty or self.composition['value'].sum() == 0:
+            with ui.card().classes('w-96 h-96 bg-slate-800 text-white items-center justify-center'):
+                ui.label('Brak danych w portfelu').classes('text-gray-400')
+            return
         muted_colors = [
             '#60a5fa', '#34d399', '#fbbf24', '#f87171', '#a78bfa',
             '#f472b6', '#2dd4bf', '#818cf8', '#e879f9', '#fb923c',
@@ -60,13 +81,20 @@ class Dashboard:
 
     @ui.refreshable
     def build_main_chart(self):
+        if self.df_history.empty:
+            with ui.card().classes('w-full h-96 bg-slate-800 text-white items-center justify-center'):
+                ui.label('Brak historii portfela').classes('text-gray-400')
+            return
         max_date = self.df_history['date'].max()
         start_date = max_date - pd.Timedelta(days=self.selected_days)
         df_filtered = self.df_history[self.df_history['date'] >= start_date]
         fig = go.Figure()
         if self.chart_mode == 'all':
-            min_yaxis = (df_filtered['portfolio_value'].min() * 0.4) if df_filtered['portfolio_value'].min() >= 0 else (df_filtered['portfolio_value'].min() * 1.15)
-            max_yaxis = (df_filtered['portfolio_value'].max() * 1.2) if df_filtered['portfolio_value'].max() >= df_filtered['invested_capital'].max() else (df_filtered['invested_capital'].max() * 1.15)
+            min_yaxis = (df_filtered['portfolio_value'].min() * 0.4) if df_filtered['portfolio_value'].min() >= 0 else (
+                        df_filtered['portfolio_value'].min() * 1.15)
+            max_yaxis = (df_filtered['portfolio_value'].max() * 1.2) if df_filtered['portfolio_value'].max() >= \
+                                                                        df_filtered['invested_capital'].max() else (
+                        df_filtered['invested_capital'].max() * 1.15)
             fig.add_trace(go.Bar(
                 x=df_filtered['date'],
                 y=df_filtered['portfolio_value'],
@@ -107,8 +135,18 @@ class Dashboard:
         ui.plotly(fig).classes('w-full h-96')
 
     @ui.refreshable
+    def build_ticker_selection_controls(self):
+        with ui.row().classes('w-auto gap-4 mb-4'):
+            options = self.portfolio.tickers if self.portfolio.tickers else []
+            ui.select(value=self.selected_ticker, options=options,
+                      on_change=lambda e: self._handle_ticker_selection(e.value)).classes(
+                'w-32 bg-slate-700 text-white')
+
+    @ui.refreshable
     def build_ticker_details_chart(self):
-        if self.selected_ticker is None:
+        if self.selected_ticker is None or self.selected_ticker not in self.portfolio.tickers:
+            with ui.card().classes('w-full h-96 bg-slate-800 text-white items-center justify-center'):
+                ui.label('Wybierz spółkę, aby zobaczyć szczegóły').classes('text-gray-400')
             return
         df_ticker_details = self.portfolio.get_ticker_history_ohlc(self.selected_ticker)
         max_date = df_ticker_details.index.max()
@@ -145,12 +183,14 @@ class Dashboard:
 
     @ui.refreshable
     def build_transactions_table(self):
-        if self.selected_ticker is None:
+        if self.selected_ticker is None or self.selected_ticker not in self.portfolio.tickers:
             return
         df_filtered = self.portfolio.transactions[self.portfolio.transactions['ticker'] == self.selected_ticker]
         df_filtered['value'] = df_filtered['shares'] * df_filtered['price']
         df_display = df_filtered[['date', 'type', 'ticker', 'shares', 'price', 'commission', 'value']]
-        df_display = df_display.rename(columns={'date': 'Data', 'type': 'Typ', 'ticker': 'Ticker', 'shares': 'Ilość', 'price': 'Cena', 'commission': 'Prowizja', 'value': 'Wartość'})
+        df_display = df_display.rename(
+            columns={'date': 'Data', 'type': 'Typ', 'ticker': 'Ticker', 'shares': 'Ilość', 'price': 'Cena',
+                     'commission': 'Prowizja', 'value': 'Wartość'})
         ui.table.from_pandas(df_display).classes('w-full bg-slate-800 text-white')
 
     @ui.refreshable
@@ -179,7 +219,9 @@ class Dashboard:
                     date_input = ui.date().props('outlined color=blue-grey-9').classes('bg-slate-800')
                 with ui.column().classes('gap-4'):
                     ticker_input = ui.input(label='Ticker').props('outlined').classes('bg-slate-800')
-                    type_input = ui.select(label='Typ', options=['BUY', 'SELL', 'DIVIDEND', 'DEPOSIT', 'WITHDRAW']).props('outlined').classes('bg-slate-800')
+                    type_input = ui.select(label='Typ',
+                                           options=['BUY', 'SELL', 'DIVIDEND', 'DEPOSIT', 'WITHDRAW']).props(
+                        'outlined').classes('bg-slate-800')
                     shares_input = ui.number(label='Ilość', precision=2).props('outlined').classes('bg-slate-800')
                 with ui.column().classes('gap-4'):
                     currency_input = ui.input(label='Waluta', value='PLN').props('outlined')
@@ -198,27 +240,27 @@ class Dashboard:
     def build_csv_upload_form(self):
         with ui.card().classes('w-96 bg-slate-800 text-white mt-4'):
             ui.label('Wgraj Transakcje z CSV').classes('text-lg font-bold mb-2')
-            ui.upload(on_upload=self._handle_csv_upload, auto_upload=True).classes('max-w-full').props('color=blue-grey-9 text-white')
+            ui.upload(on_upload=self._handle_csv_upload, auto_upload=True).classes('max-w-full').props(
+                'color=blue-grey-9 text-white')
 
     def build_main_chart_days_controls(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
             ui.select(value=self.selected_days, options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 9999: 'All'},
-                      on_change=lambda e: self._handle_main_chart_days_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+                      on_change=lambda e: self._handle_main_chart_days_selection(e.value)).classes(
+                'w-32 bg-slate-700 text-white')
 
     def build_details_chart_days_controls(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
-            ui.select(value=self.selected_days, options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 1095: '3y', 1826: '5y'},
-                      on_change=lambda e: self._handle_details_chart_days_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+            ui.select(value=self.selected_days,
+                      options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 1095: '3y', 1826: '5y'},
+                      on_change=lambda e: self._handle_details_chart_days_selection(e.value)).classes(
+                'w-32 bg-slate-700 text-white')
 
     def build_chart_mode_controls(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
             ui.select(value=self.chart_mode, options={'all': 'Całość', 'profit': 'Zysk / Strata'},
-                      on_change=lambda e: self._handle_chart_mode_selection(e.value)).classes('w-32 bg-slate-700 text-white')
-
-    def build_ticker_selection_controls(self):
-        with ui.row().classes('w-auto gap-4 mb-4'):
-            ui.select(value=self.selected_ticker, options=self.portfolio.tickers,
-                      on_change=lambda e: self._handle_ticker_selection(e.value)).classes('w-32 bg-slate-700 text-white')
+                      on_change=lambda e: self._handle_chart_mode_selection(e.value)).classes(
+                'w-32 bg-slate-700 text-white')
 
     def build_refresh_button(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
@@ -243,55 +285,61 @@ class Dashboard:
         self.build_ticker_details_chart.refresh()
         self.build_transactions_table.refresh()
 
-    def _handle_insert_transaction(self, date_input, ticker_input, type_input, shares_input, price_input, currency_input, commission_input):
-        add_transactions(date_input, ticker_input, type_input, shares_input, price_input, currency_input, commission_input)
-        self.portfolio = Portfolio(get_all_transactions())
-        self.df_history = self.portfolio.get_portfolio_history()
-        self.composition = self.portfolio.get_current_composition()
-        self.latest = self.df_history.iloc[-1] if not self.df_history.empty else {'portfolio_value': 0.0, 'invested_capital': 0.0, 'profit': 0.0, 'available_funds': 0.0}
-
-        self.build_kpi_cards.refresh()
-        self.build_pie_chart.refresh()
-        self.build_main_chart.refresh()
-        self.build_ticker_details_chart.refresh()
-        self.build_transactions_table.refresh()
-        self.build_best_worst_transactions.refresh()
-
+    def _handle_insert_transaction(self, date_input, ticker_input, type_input, shares_input, price_input,
+                                   currency_input, commission_input):
+        add_transactions(date_input, ticker_input, type_input, shares_input, price_input, currency_input,
+                         commission_input)
+        self._update_state()
         ui.notify('Transakcja została pomyślnie dodana!', color='green')
 
     def _handle_refresh(self):
-        self.portfolio = Portfolio(get_all_transactions())
-        self.df_history = self.portfolio.get_portfolio_history()
-        self.composition = self.portfolio.get_current_composition()
-        self.latest = self.df_history.iloc[-1] if not self.df_history.empty else {'portfolio_value': 0.0, 'invested_capital': 0.0, 'profit': 0.0, 'available_funds': 0.0}
-
-        self.build_kpi_cards.refresh()
-        self.build_pie_chart.refresh()
-        self.build_main_chart.refresh()
-        self.build_ticker_details_chart.refresh()
-        self.build_transactions_table.refresh()
-        self.build_best_worst_transactions.refresh()
-
+        self._update_state()
         ui.notify('Dane portfela zostały odświeżone!', color='green')
 
-    def _handle_csv_upload(self, e):
+    async def _handle_csv_upload(self, e):
         import io
-        df = pd.read_csv(io.BytesIO(e.content))
-        add_transactions_df(df)
-
-        self.portfolio = Portfolio(get_all_transactions())
-        self.df_history = self.portfolio.get_portfolio_history()
-        self.composition = self.portfolio.get_current_composition()
-        self.latest = self.df_history.iloc[-1] if not self.df_history.empty else {'portfolio_value': 0.0, 'invested_capital': 0.0, 'profit': 0.0, 'available_funds': 0.0}
-
-        self.build_kpi_cards.refresh()
-        self.build_pie_chart.refresh()
-        self.build_main_chart.refresh()
-        self.build_ticker_details_chart.refresh()
-        self.build_transactions_table.refresh()
-        self.build_best_worst_transactions.refresh()
-
-        ui.notify('Transakcje z pliku CSV zostały pomyślnie dodane!', color='green')
+        import inspect
+        try:
+            if hasattr(e, 'file'):
+                res = e.file.read()
+            elif hasattr(e, 'content'):
+                res = e.content.read()
+            else:
+                raise AttributeError("Brak atrybutu pliku w obiekcie zdarzenia.")
+            if inspect.isawaitable(res):
+                content_bytes = await res
+            else:
+                content_bytes = res
+            try:
+                df = pd.read_csv(io.BytesIO(content_bytes), sep=None, engine='python')
+            except Exception:
+                df = pd.read_csv(io.BytesIO(content_bytes), sep=';')
+            df.columns = [str(c).lower().strip() for c in df.columns]
+            column_mapping = {
+                'time': 'date', 'data': 'date',
+                'symbol': 'ticker', 'akcja': 'ticker',
+                'shares': 'shares', 'ilosc': 'shares', 'ilość': 'shares',
+                'price': 'price', 'cena': 'price',
+                'commission': 'commission', 'prowizja': 'commission',
+                'currency': 'currency', 'waluta': 'currency'
+            }
+            df = df.rename(columns=column_mapping)
+            required_defaults = {
+                'currency': 'PLN',
+                'commission': 0.0,
+                'shares': 0.0,
+                'price': 0.0
+            }
+            for col, default_val in required_defaults.items():
+                if col not in df.columns:
+                    df[col] = default_val
+            if 'date' in df.columns:
+                df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
+            add_transactions_df(df)
+            self._update_state()
+            ui.notify(f'Pomyślnie załadowano {len(df)} transakcji!', color='green')
+        except Exception as ex:
+            ui.notify(f'Błąd podczas wczytywania pliku: {ex}', color='red', duration=10.0)
 
     ### ---Build UI--- ###
 

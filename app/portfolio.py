@@ -3,11 +3,21 @@ import yfinance as yf
 import pandas as pd
 import requests
 
+
 class Portfolio:
     def __init__(self, df_transactions):
-        self.transactions = df_transactions
-        self.tickers = df_transactions[df_transactions['ticker'] != 'PLN']['ticker'].unique().tolist()
-        self.start_date = df_transactions['date'].min()
+        self.transactions = df_transactions if df_transactions is not None else pd.DataFrame()
+        if not self.transactions.empty and 'ticker' in self.transactions.columns:
+            self.tickers = [t for t in
+                            self.transactions[self.transactions['ticker'] != 'PLN']['ticker'].unique().tolist() if
+                            pd.notna(t)]
+        else:
+            self.tickers = []
+        if not self.transactions.empty and 'date' in self.transactions.columns and pd.notna(
+                self.transactions['date'].min()):
+            self.start_date = pd.to_datetime(self.transactions['date'].min()).strftime('%Y-%m-%d')
+        else:
+            self.start_date = pd.Timestamp.today().strftime('%Y-%m-%d')
         self.prices = self._fetch_and_prepare_prices()
 
     def _fetch_and_prepare_prices(self):
@@ -35,6 +45,8 @@ class Portfolio:
             except Exception:
                 pass
         prices = pd.DataFrame(prices_dict)
+        if prices.empty:
+            return pd.DataFrame(index=full_idx)
         prices = prices.reindex(full_idx)
         prices = prices.ffill().bfill()
         return prices
@@ -49,7 +61,8 @@ class Portfolio:
                 change = row['price'] if row['type'] in ['DEPOSIT', 'DIVIDEND'] else -row['price']
             else:
                 transaction_value = row['shares'] * row['price']
-                change = -(transaction_value + row['commission']) if row['type'] == 'BUY' else (transaction_value - row['commission'])
+                change = -(transaction_value + row['commission']) if row['type'] == 'BUY' else (
+                            transaction_value - row['commission'])
             if t_date in available_cash.index:
                 available_cash.loc[t_date] += change
 
@@ -91,7 +104,8 @@ class Portfolio:
             profit_loss = self._get_profit_loss(ticker)
             trades_profit_loss.append({'ticker': ticker, 'profit_loss': profit_loss})
         trades_profit_loss_df = pd.DataFrame(trades_profit_loss)
-        trades_profit_loss_df = trades_profit_loss_df.sort_values(by='profit_loss', ascending=False).reset_index(drop=True)
+        trades_profit_loss_df = trades_profit_loss_df.sort_values(by='profit_loss', ascending=False).reset_index(
+            drop=True)
         return trades_profit_loss_df
 
     def get_ticker_history_ohlc(self, ticker):
@@ -150,7 +164,6 @@ class Portfolio:
 
         return result_df
 
-
     def get_current_composition(self):
         if self.prices.empty or not self.tickers:
             return pd.DataFrame(columns=['ticker', 'shares', 'price', 'value', 'percentage'])
@@ -158,8 +171,10 @@ class Portfolio:
 
         current_shares = {}
         for ticker in self.tickers:
-            buys = self.transactions[(self.transactions['ticker'] == ticker) & (self.transactions['type'] == 'BUY')]['shares'].sum()
-            sells = self.transactions[(self.transactions['ticker'] == ticker) & (self.transactions['type'] == 'SELL')]['shares'].sum()
+            buys = self.transactions[(self.transactions['ticker'] == ticker) & (self.transactions['type'] == 'BUY')][
+                'shares'].sum()
+            sells = self.transactions[(self.transactions['ticker'] == ticker) & (self.transactions['type'] == 'SELL')][
+                'shares'].sum()
             current_shares[ticker] = buys - sells
 
         composition = []
