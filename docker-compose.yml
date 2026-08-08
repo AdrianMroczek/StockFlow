@@ -1,0 +1,9 @@
+services:
+  stockflow:
+    build: .
+    container_name: stockflow_app
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

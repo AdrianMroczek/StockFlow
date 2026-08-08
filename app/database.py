@@ -36,6 +36,7 @@ def add_transactions_df(df):
     conn.close()
 
 def get_all_transactions():
+    init_db()
     conn = get_connection()
     df = conn.execute("SELECT * FROM transactions ORDER BY date ASC").df()
     conn.close()

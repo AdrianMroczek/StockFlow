@@ -1,16 +1,16 @@
 from nicegui import ui
 import plotly.graph_objects as go
-from portfolio import Portfolio, df_transactions
-from database import add_transactions, get_all_transactions, add_transactions_df
+from portfolio import Portfolio
+from database import add_transactions, get_all_transactions, add_transactions_df, init_db
 import pandas as pd
-import io
+
 
 class Dashboard:
     def __init__(self):
-        self.portfolio = Portfolio(df_transactions)
+        self.portfolio = Portfolio(get_all_transactions())
         self.df_history = self.portfolio.get_portfolio_history()
         self.composition = self.portfolio.get_current_composition()
-        self.latest = self.df_history.iloc[-1]
+        self.latest = self.df_history.iloc[-1] if not self.df_history.empty else {'portfolio_value': 0.0, 'invested_capital': 0.0, 'profit': 0.0, 'available_funds': 0.0}
         self.selected_days = 30
         self.chart_mode = 'all'
         self.selected_ticker = self.portfolio.tickers[0] if self.portfolio.tickers else None
@@ -248,7 +248,7 @@ class Dashboard:
         self.portfolio = Portfolio(get_all_transactions())
         self.df_history = self.portfolio.get_portfolio_history()
         self.composition = self.portfolio.get_current_composition()
-        self.latest = self.df_history.iloc[-1]
+        self.latest = self.df_history.iloc[-1] if not self.df_history.empty else {'portfolio_value': 0.0, 'invested_capital': 0.0, 'profit': 0.0, 'available_funds': 0.0}
 
         self.build_kpi_cards.refresh()
         self.build_pie_chart.refresh()
@@ -263,7 +263,7 @@ class Dashboard:
         self.portfolio = Portfolio(get_all_transactions())
         self.df_history = self.portfolio.get_portfolio_history()
         self.composition = self.portfolio.get_current_composition()
-        self.latest = self.df_history.iloc[-1]
+        self.latest = self.df_history.iloc[-1] if not self.df_history.empty else {'portfolio_value': 0.0, 'invested_capital': 0.0, 'profit': 0.0, 'available_funds': 0.0}
 
         self.build_kpi_cards.refresh()
         self.build_pie_chart.refresh()
@@ -282,7 +282,7 @@ class Dashboard:
         self.portfolio = Portfolio(get_all_transactions())
         self.df_history = self.portfolio.get_portfolio_history()
         self.composition = self.portfolio.get_current_composition()
-        self.latest = self.df_history.iloc[-1]
+        self.latest = self.df_history.iloc[-1] if not self.df_history.empty else {'portfolio_value': 0.0, 'invested_capital': 0.0, 'profit': 0.0, 'available_funds': 0.0}
 
         self.build_kpi_cards.refresh()
         self.build_pie_chart.refresh()
@@ -334,6 +334,7 @@ class Dashboard:
                     self.build_refresh_button()
 
 if __name__ in {"__main__", "__mp_main__"}:
+    init_db()
     dashboard = Dashboard()
     dashboard.build()
-    ui.run(title='StockFlow', port=8080, dark=True, reload=False)
+    ui.run(title='StockFlow', port=8001, dark=True, reload=False, host='0.0.0.0')

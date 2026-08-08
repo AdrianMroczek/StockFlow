@@ -3,8 +3,6 @@ import yfinance as yf
 import pandas as pd
 import requests
 
-df_transactions = get_all_transactions()
-
 class Portfolio:
     def __init__(self, df_transactions):
         self.transactions = df_transactions
@@ -13,6 +11,8 @@ class Portfolio:
         self.prices = self._fetch_and_prepare_prices()
 
     def _fetch_and_prepare_prices(self):
+        if not self.tickers:
+            return pd.DataFrame()
         prices_dict = {}
         headers = {'User-Agent': 'Mozilla/5.0'}
         full_idx = pd.date_range(start=self.start_date, end=pd.Timestamp.today().normalize())
@@ -40,6 +40,8 @@ class Portfolio:
         return prices
 
     def _get_free_cash_history(self):
+        if self.prices.empty:
+            return pd.Series(dtype=float, index=self.prices.index)
         available_cash = pd.Series(0.0, index=self.prices.index)
         for _, row in self.transactions.iterrows():
             t_date = pd.to_datetime(row['date'])
@@ -55,6 +57,8 @@ class Portfolio:
         return available_funds
 
     def _get_sold_tickers(self):
+        if self.transactions.empty:
+            return []
         sold_tickers = self.transactions[self.transactions['type'] == 'SELL']['ticker'].unique().tolist()
         return sold_tickers
 
@@ -104,6 +108,8 @@ class Portfolio:
         return ohlc_data
 
     def get_portfolio_history(self):
+        if self.prices.empty:
+            return pd.DataFrame(columns=['date', 'portfolio_value', 'invested_capital', 'profit', 'available_funds'])
         shares_history = pd.DataFrame(0.0, index=self.prices.index, columns=self.tickers)
 
         for _, row in self.transactions[self.transactions['ticker'] != 'PLN'].iterrows():
@@ -146,6 +152,8 @@ class Portfolio:
 
 
     def get_current_composition(self):
+        if self.prices.empty or not self.tickers:
+            return pd.DataFrame(columns=['ticker', 'shares', 'price', 'value', 'percentage'])
         latest_prices = self.prices.iloc[-1]
 
         current_shares = {}
@@ -169,6 +177,8 @@ class Portfolio:
                 })
 
         comp_df = pd.DataFrame(composition)
+        if comp_df.empty:
+            return pd.DataFrame(columns=['ticker', 'shares', 'price', 'value', 'percentage'])
         total_val = comp_df['value'].sum()
         comp_df['percentage'] = (comp_df['value'] / total_val) * 100
 
@@ -176,6 +186,7 @@ class Portfolio:
 
 
 if __name__ == '__main__':
+    df_transactions = get_all_transactions()
     portfolio = Portfolio(df_transactions)
     print("--- HISTORIA PORTFELA ---")
     print(portfolio.get_portfolio_history().tail())
