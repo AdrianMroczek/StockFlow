@@ -158,7 +158,7 @@ class Portfolio:
             'date': self.prices.index,
             'portfolio_value': total_stock_value + available_funds,
             'invested_capital': invested_capital,
-            'profit': total_stock_value - invested_capital,
+            'profit': total_stock_value + available_funds - invested_capital,
             'available_funds': available_funds
         }).reset_index(drop=True)
 
