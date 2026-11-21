@@ -2,6 +2,8 @@ import duckdb
 import pandas as pd
 from pathlib import Path
 
+from transaction_rules import prepare_transactions, validate_no_oversell
+
 BASE_DIR = Path(__file__).parent.parent
 DB_FILE = str(BASE_DIR / 'data' / 'stockflow.duckdb')
 
@@ -24,16 +26,37 @@ def init_db():
     conn.close()
 
 def add_transactions(date, ticker, type_, shares, price, currency='PLN', commission=0.0):
-    conn=get_connection()
-    conn.execute("INSERT INTO transactions (date, ticker, type, shares, price, currency, commission) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                 (date, ticker, type_, shares, price, currency, commission ))
-    conn.close()
+    transaction = pd.DataFrame([{
+        'date': date,
+        'ticker': ticker,
+        'type': type_,
+        'shares': shares,
+        'price': price,
+        'currency': currency,
+        'commission': commission,
+    }])
+    add_transactions_df(transaction)
+
 
 def add_transactions_df(df):
-    conn=get_connection()
-    conn.execute(
-        "INSERT INTO transactions SELECT nextval('seq_transactions_id'), date, ticker, type, shares, price, currency, commission FROM df")
-    conn.close()
+    new_transactions = prepare_transactions(df)
+    if new_transactions.empty:
+        return
+
+    init_db()
+    conn = get_connection()
+    try:
+        existing = conn.execute(
+            "SELECT date, ticker, type, shares, price, currency, commission FROM transactions"
+        ).df()
+        validate_no_oversell(pd.concat([existing, new_transactions], ignore_index=True))
+        conn.execute(
+            "INSERT INTO transactions "
+            "SELECT nextval('seq_transactions_id'), date, ticker, type, shares, price, currency, commission "
+            "FROM new_transactions"
+        )
+    finally:
+        conn.close()
 
 def get_all_transactions():
     init_db()

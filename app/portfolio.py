@@ -1,4 +1,14 @@
 from database import get_all_transactions
+from transaction_rules import (
+    BUY,
+    DEPOSIT,
+    SECURITY_OPERATION_TYPES,
+    SELL,
+    WITHDRAW,
+    cash_change,
+    share_change,
+    validate_no_oversell,
+)
 import yfinance as yf
 import pandas as pd
 import requests
@@ -6,26 +16,32 @@ import requests
 
 class Portfolio:
     def __init__(self, df_transactions):
-        self.transactions = df_transactions if df_transactions is not None else pd.DataFrame()
-        if not self.transactions.empty and 'ticker' in self.transactions.columns:
-            self.tickers = [t for t in
-                            self.transactions[self.transactions['ticker'] != 'PLN']['ticker'].unique().tolist() if
-                            pd.notna(t)]
-        else:
-            self.tickers = []
-        if not self.transactions.empty and 'date' in self.transactions.columns and pd.notna(
-                self.transactions['date'].min()):
-            self.start_date = pd.to_datetime(self.transactions['date'].min()).strftime('%Y-%m-%d')
-        else:
-            self.start_date = pd.Timestamp.today().strftime('%Y-%m-%d')
+        self.transactions = validate_no_oversell(df_transactions)
+        security_transactions = self.transactions[
+            self.transactions['type'].isin(SECURITY_OPERATION_TYPES)
+        ]
+        self.tickers = security_transactions['ticker'].unique().tolist()
+
+        today = pd.Timestamp.today().normalize()
+        first_transaction_date = (
+            self.transactions['date'].min() if not self.transactions.empty else today
+        )
+        last_transaction_date = (
+            self.transactions['date'].max() if not self.transactions.empty else today
+        )
+        self.start_date = first_transaction_date.strftime('%Y-%m-%d')
+        self.history_index = pd.date_range(
+            start=first_transaction_date,
+            end=max(today, last_transaction_date),
+        )
         self.prices = self._fetch_and_prepare_prices()
 
     def _fetch_and_prepare_prices(self):
         if not self.tickers:
-            return pd.DataFrame()
+            return pd.DataFrame(index=self.history_index)
         prices_dict = {}
         headers = {'User-Agent': 'Mozilla/5.0'}
-        full_idx = pd.date_range(start=self.start_date, end=pd.Timestamp.today().normalize())
+        full_idx = self.history_index
         for ticker in self.tickers:
             try:
                 data = yf.download(ticker, start=self.start_date, progress=False)['Close']
@@ -52,22 +68,12 @@ class Portfolio:
         return prices
 
     def _get_free_cash_history(self):
-        if self.prices.empty:
-            return pd.Series(dtype=float, index=self.prices.index)
-        available_cash = pd.Series(0.0, index=self.prices.index)
+        available_cash = pd.Series(0.0, index=self.history_index)
         for _, row in self.transactions.iterrows():
-            t_date = pd.to_datetime(row['date'])
-            if row['ticker'] == 'PLN':
-                change = row['price'] if row['type'] in ['DEPOSIT', 'DIVIDEND'] else -row['price']
-            else:
-                transaction_value = row['shares'] * row['price']
-                change = -(transaction_value + row['commission']) if row['type'] == 'BUY' else (
-                            transaction_value - row['commission'])
+            t_date = pd.Timestamp(row['date']).normalize()
             if t_date in available_cash.index:
-                available_cash.loc[t_date] += change
-
-        available_funds = available_cash.cumsum()
-        return available_funds
+                available_cash.loc[t_date] += cash_change(row)
+        return available_cash.cumsum()
 
     def _get_sold_tickers(self):
         if self.transactions.empty:
@@ -122,81 +128,82 @@ class Portfolio:
         return ohlc_data
 
     def get_portfolio_history(self):
-        if self.prices.empty:
-            return pd.DataFrame(columns=['date', 'portfolio_value', 'invested_capital', 'profit', 'available_funds'])
-        shares_history = pd.DataFrame(0.0, index=self.prices.index, columns=self.tickers)
-
-        for _, row in self.transactions[self.transactions['ticker'] != 'PLN'].iterrows():
-            t_date = pd.to_datetime(row['date'])
-            t_ticker = row['ticker']
-            change = row['shares'] if row['type'] == 'BUY' else -row['shares']
-
+        if self.transactions.empty:
+            return pd.DataFrame(
+                columns=['date', 'portfolio_value', 'invested_capital', 'profit', 'available_funds']
+            )
+        shares_history = pd.DataFrame(0.0, index=self.history_index, columns=self.tickers)
+        security_transactions = self.transactions[
+            self.transactions['type'].isin(SECURITY_OPERATION_TYPES)
+        ]
+        for _, row in security_transactions.iterrows():
+            t_date = pd.Timestamp(row['date']).normalize()
             if t_date in shares_history.index:
-                shares_history.loc[t_date, t_ticker] += change
+                shares_history.loc[t_date, row['ticker']] += share_change(row)
 
         shares_history = shares_history.cumsum()
-        portfolio_values_per_stock = shares_history * self.prices
-        total_stock_value = portfolio_values_per_stock.sum(axis=1)
+        prices = self.prices.reindex(index=self.history_index, columns=self.tickers).fillna(0.0)
+        total_stock_value = (shares_history * prices).sum(axis=1)
 
-        cash_df = pd.Series(0.0, index=self.prices.index)
-        for _, row in self.transactions[self.transactions['ticker'] == 'PLN'].iterrows():
-            c_date = pd.to_datetime(row['date'])
-            if row['type'] == 'DEPOSIT':
-                change = row['price']
-            elif row['type'] == 'WITHDRAW':
-                change = -row['price']
+        capital_flows = pd.Series(0.0, index=self.history_index)
+        for _, row in self.transactions.iterrows():
+            if row['type'] == DEPOSIT:
+                change = float(row['price'])
+            elif row['type'] == WITHDRAW:
+                change = -float(row['price'])
             else:
-                change = 0.0
-            if c_date in cash_df.index:
-                cash_df.loc[c_date] += change
-
-        invested_capital = cash_df.cumsum()
-
+                continue
+            c_date = pd.Timestamp(row['date']).normalize()
+            if c_date in capital_flows.index:
+                capital_flows.loc[c_date] += change
+        invested_capital = capital_flows.cumsum()
         available_funds = self._get_free_cash_history()
 
-        result_df = pd.DataFrame({
-            'date': self.prices.index,
+        return pd.DataFrame({
+            'date': self.history_index,
             'portfolio_value': total_stock_value + available_funds,
             'invested_capital': invested_capital,
             'profit': total_stock_value + available_funds - invested_capital,
             'available_funds': available_funds
         }).reset_index(drop=True)
 
-        return result_df
-
     def get_current_composition(self):
-        if self.prices.empty or not self.tickers:
-            return pd.DataFrame(columns=['ticker', 'shares', 'price', 'value', 'percentage'])
-        latest_prices = self.prices.iloc[-1]
-
+        latest_prices = self.prices.iloc[-1] if not self.prices.empty else pd.Series(dtype=float)
         current_shares = {}
         for ticker in self.tickers:
-            buys = self.transactions[(self.transactions['ticker'] == ticker) & (self.transactions['type'] == 'BUY')][
-                'shares'].sum()
-            sells = self.transactions[(self.transactions['ticker'] == ticker) & (self.transactions['type'] == 'SELL')][
-                'shares'].sum()
-            current_shares[ticker] = buys - sells
+            ticker_transactions = self.transactions[
+                (self.transactions['ticker'] == ticker)
+                & self.transactions['type'].isin(SECURITY_OPERATION_TYPES)
+            ]
+            current_shares[ticker] = sum(share_change(row) for _, row in ticker_transactions.iterrows())
 
         composition = []
         for ticker, shares in current_shares.items():
-            if shares > 0:
-                price = latest_prices.get(ticker, 0.0)
+            if shares > 1e-9:
+                price = float(latest_prices.get(ticker, 0.0))
                 if pd.isna(price):
                     price = 0.0
-                val = shares * price
                 composition.append({
                     'ticker': ticker,
                     'shares': shares,
                     'price': price,
-                    'value': val
+                    'value': shares * price
                 })
+
+        available_funds = float(self._get_free_cash_history().iloc[-1])
+        if available_funds > 0:
+            composition.append({
+                'ticker': 'PLN',
+                'shares': available_funds,
+                'price': 1.0,
+                'value': available_funds
+            })
 
         comp_df = pd.DataFrame(composition)
         if comp_df.empty:
             return pd.DataFrame(columns=['ticker', 'shares', 'price', 'value', 'percentage'])
         total_val = comp_df['value'].sum()
-        comp_df['percentage'] = (comp_df['value'] / total_val) * 100
-
+        comp_df['percentage'] = (comp_df['value'] / total_val) * 100 if total_val else 0.0
         return comp_df
 
 
