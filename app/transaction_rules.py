@@ -29,6 +29,9 @@ def prepare_transactions(transactions):
     prepared['date'] = pd.to_datetime(prepared['date'], errors='raise').dt.normalize()
     if prepared['date'].isna().any():
         raise ValueError('Operacja wymaga daty')
+    future_dates = prepared['date'] > pd.Timestamp.today().normalize()
+    if future_dates.any():
+        raise ValueError('Data transakcji nie może być z przyszłości')
 
     prepared['commission'] = prepared['commission'].fillna(0.0)
     prepared.loc[prepared['type'].isin(CASH_OPERATION_TYPES), 'shares'] = 0.0

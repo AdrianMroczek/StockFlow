@@ -87,6 +87,28 @@ class PortfolioTransactionTests(unittest.TestCase):
             finally:
                 database.DB_FILE = original_db_file
 
+    def test_future_transaction_is_rejected(self):
+        future = (pd.Timestamp.today().normalize() + pd.Timedelta(days=1)).strftime('%Y-%m-%d')
+        source = transactions([
+            (future, 'PLN', 'DEPOSIT', None, 1000, 'PLN', None),
+        ])
+        with self.assertRaisesRegex(ValueError, 'przyszłości'):
+            Portfolio(source)
+
+    def test_missing_quotes_leave_valuation_and_composition_unavailable(self):
+        source = transactions([
+            ('2026-01-01', 'PLN', 'DEPOSIT', None, 1000, 'PLN', None),
+            ('2026-01-02', 'AAA.WA', 'BUY', 2, 100, 'PLN', 0),
+        ])
+
+        with patch.object(Portfolio, '_fetch_and_prepare_prices',
+                          lambda portfolio: pd.DataFrame(index=portfolio.history_index)):
+            portfolio = Portfolio(source)
+
+        history = portfolio.get_portfolio_history()
+        self.assertTrue(pd.isna(history.iloc[-1]['portfolio_value']))
+        self.assertTrue(portfolio.get_current_composition().empty)
+
 
 if __name__ == '__main__':
     unittest.main()

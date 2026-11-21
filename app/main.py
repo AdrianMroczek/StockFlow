@@ -297,10 +297,19 @@ class Dashboard:
         try:
             add_transactions(date_input, ticker_input, type_input, shares_input, price_input, currency_input,
                              commission_input)
-            self._update_state()
-            ui.notify('Transakcja została pomyślnie dodana!', color='green')
         except Exception as ex:
             ui.notify(f'Nie dodano transakcji: {ex}', color='red', duration=10.0)
+            return
+        try:
+            self._update_state()
+        except Exception as ex:
+            ui.notify(
+                f'Transakcja została dodana, ale nie udało się odświeżyć panelu: {ex}',
+                color='red',
+                duration=10.0,
+            )
+            return
+        ui.notify('Transakcja została pomyślnie dodana!', color='green')
 
     def _handle_refresh(self):
         self._update_state()
@@ -346,10 +355,19 @@ class Dashboard:
             if 'date' in df.columns:
                 df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
             add_transactions_df(df)
-            self._update_state()
-            ui.notify(f'Pomyślnie załadowano {len(df)} transakcji!', color='green')
         except Exception as ex:
             ui.notify(f'Błąd podczas wczytywania pliku: {ex}', color='red', duration=10.0)
+            return
+        try:
+            self._update_state()
+        except Exception as ex:
+            ui.notify(
+                f'Transakcje zostały dodane, ale nie udało się odświeżyć panelu: {ex}',
+                color='red',
+                duration=10.0,
+            )
+            return
+        ui.notify(f'Pomyślnie załadowano {len(df)} transakcji!', color='green')
 
     ### ---Build UI--- ###
 

@@ -142,8 +142,11 @@ class Portfolio:
                 shares_history.loc[t_date, row['ticker']] += share_change(row)
 
         shares_history = shares_history.cumsum()
-        prices = self.prices.reindex(index=self.history_index, columns=self.tickers).fillna(0.0)
+        prices = self.prices.reindex(index=self.history_index, columns=self.tickers)
+        missing_prices = (shares_history.abs() > 1e-9) & (~prices.notna() | (prices <= 0))
+        prices = prices.fillna(0.0)
         total_stock_value = (shares_history * prices).sum(axis=1)
+        has_missing_prices = missing_prices.any(axis=1)
 
         capital_flows = pd.Series(0.0, index=self.history_index)
         for _, row in self.transactions.iterrows():
@@ -158,12 +161,16 @@ class Portfolio:
                 capital_flows.loc[c_date] += change
         invested_capital = capital_flows.cumsum()
         available_funds = self._get_free_cash_history()
+        portfolio_value = total_stock_value + available_funds
+        profit = portfolio_value - invested_capital
+        portfolio_value.loc[has_missing_prices] = float('nan')
+        profit.loc[has_missing_prices] = float('nan')
 
         return pd.DataFrame({
             'date': self.history_index,
-            'portfolio_value': total_stock_value + available_funds,
+            'portfolio_value': portfolio_value,
             'invested_capital': invested_capital,
-            'profit': total_stock_value + available_funds - invested_capital,
+            'profit': profit,
             'available_funds': available_funds
         }).reset_index(drop=True)
 
@@ -178,17 +185,22 @@ class Portfolio:
             current_shares[ticker] = sum(share_change(row) for _, row in ticker_transactions.iterrows())
 
         composition = []
+        has_unpriced_holding = False
         for ticker, shares in current_shares.items():
             if shares > 1e-9:
                 price = float(latest_prices.get(ticker, 0.0))
-                if pd.isna(price):
-                    price = 0.0
+                if pd.isna(price) or price <= 0:
+                    has_unpriced_holding = True
+                    continue
                 composition.append({
                     'ticker': ticker,
                     'shares': shares,
                     'price': price,
                     'value': shares * price
                 })
+
+        if has_unpriced_holding:
+            return pd.DataFrame(columns=['ticker', 'shares', 'price', 'value', 'percentage'])
 
         available_funds = float(self._get_free_cash_history().iloc[-1])
         if available_funds > 0:
