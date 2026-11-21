@@ -1,6 +1,8 @@
 import numpy as np
 import pandas as pd
 
+from constants import DEFAULT_CURRENCY, SHARE_TOLERANCE
+
 BUY = 'BUY'
 SELL = 'SELL'
 DEPOSIT = 'DEPOSIT'
@@ -25,7 +27,7 @@ def prepare_transactions(transactions):
     prepared = transactions[list(REQUIRED_COLUMNS)].copy()
     prepared['type'] = prepared['type'].fillna('').astype(str).str.strip().str.upper()
     prepared['ticker'] = prepared['ticker'].fillna('').astype(str).str.strip().str.upper()
-    prepared['currency'] = prepared['currency'].fillna('PLN').astype(str).str.strip().str.upper()
+    prepared['currency'] = prepared['currency'].fillna(DEFAULT_CURRENCY).astype(str).str.strip().str.upper()
     prepared['date'] = pd.to_datetime(prepared['date'], errors='raise').dt.normalize()
     if prepared['date'].isna().any():
         raise ValueError('Operacja wymaga daty')
@@ -45,7 +47,7 @@ def prepare_transactions(transactions):
         raise ValueError(f"Nieobsługiwany typ operacji: {', '.join(unsupported)}")
 
     invalid_security_tickers = prepared['type'].isin(SECURITY_OPERATION_TYPES) & (
-        prepared['ticker'].eq('') | prepared['ticker'].eq('PLN')
+        prepared['ticker'].eq('') | prepared['ticker'].eq(DEFAULT_CURRENCY)
     )
     if invalid_security_tickers.any():
         raise ValueError('Operacje BUY i SELL wymagają symbolu instrumentu innego niż PLN')
@@ -57,8 +59,8 @@ def prepare_transactions(transactions):
     if (prepared['price'] < 0).any() or (prepared['commission'] < 0).any():
         raise ValueError('Cena i prowizja nie mogą być ujemne')
 
-    prepared.loc[prepared['type'].isin({DEPOSIT, WITHDRAW}), 'ticker'] = 'PLN'
-    prepared.loc[prepared['type'].eq(DIVIDEND) & prepared['ticker'].eq(''), 'ticker'] = 'PLN'
+    prepared.loc[prepared['type'].isin({DEPOSIT, WITHDRAW}), 'ticker'] = DEFAULT_CURRENCY
+    prepared.loc[prepared['type'].eq(DIVIDEND) & prepared['ticker'].eq(''), 'ticker'] = DEFAULT_CURRENCY
     return prepared
 
 
@@ -96,7 +98,7 @@ def validate_no_oversell(transactions):
         sold = daily_transactions.loc[daily_transactions['type'].eq(SELL), 'shares'].sum()
         ticker = daily_transactions.iloc[0]['ticker']
         remaining = holdings.get(ticker, 0.0) + float(bought) - float(sold)
-        if remaining < -1e-9:
+        if remaining < -SHARE_TOLERANCE:
             date = daily_transactions.iloc[0]['date'].strftime('%Y-%m-%d')
             raise ValueError(
                 f"Sprzedaż ponad stan dla {ticker}: dostępne {holdings.get(ticker, 0.0) + float(bought):g}, "

@@ -1,9 +1,10 @@
+import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pandas as pd
 
@@ -11,7 +12,8 @@ APP_DIR = Path(__file__).resolve().parents[1] / 'app'
 sys.path.insert(0, str(APP_DIR))
 
 import database
-from portfolio import Portfolio
+import portfolio as portfolio_module
+from portfolio import MarketDataError, Portfolio
 
 
 COLUMNS = ['date', 'ticker', 'type', 'shares', 'price', 'currency', 'commission']
@@ -108,6 +110,125 @@ class PortfolioTransactionTests(unittest.TestCase):
         history = portfolio.get_portfolio_history()
         self.assertTrue(pd.isna(history.iloc[-1]['portfolio_value']))
         self.assertTrue(portfolio.get_current_composition().empty)
+
+    def test_fully_liquidated_portfolio_is_not_an_outage(self):
+        source = transactions([
+            ('2026-01-01', 'AAA.WA', 'BUY', 1, 10, 'PLN', 0),
+            ('2026-01-02', 'AAA.WA', 'SELL', 1, 10, 'PLN', 0),
+        ])
+        with patch.object(Portfolio, '_fetch_and_prepare_prices', self.fake_prices):
+            portfolio = Portfolio(source)
+
+        self.assertFalse(portfolio.has_open_holdings)
+        self.assertTrue(portfolio.get_current_composition().empty)
+
+    def test_market_download_retries_and_uses_timeout(self):
+        source = transactions([
+            ('2026-01-01', 'AAA.WA', 'BUY', 1, 10, 'PLN', 0),
+        ])
+        history = pd.DataFrame(
+            {'Close': [10.0]},
+            index=pd.DatetimeIndex(['2026-01-01']),
+        )
+        portfolio = Portfolio(source, refresh_prices=False)
+
+        with patch.object(portfolio_module.yf, 'download', side_effect=[RuntimeError('timeout'), history]) as download:
+            with patch.object(portfolio_module.time, 'sleep'):
+                result = portfolio._download_history('AAA.WA', start='2026-01-01')
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(download.call_count, 2)
+        self.assertIn('timeout', download.call_args.kwargs)
+
+    def test_cached_prices_survive_market_outage(self):
+        source = transactions([
+            ('2026-01-01', 'AAA.WA', 'BUY', 1, 10, 'PLN', 0),
+        ])
+        cache = {
+            'prices': {
+                'AAA.WA': [
+                    {'date': '2026-01-01', 'price': 10.0},
+                ]
+            }
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_file = Path(temp_dir) / 'market_cache.json'
+            cache_file.write_text(json.dumps(cache), encoding='utf-8')
+            with patch.object(portfolio_module, 'MARKET_CACHE_FILE', cache_file):
+                portfolio = Portfolio(source, refresh_prices=False)
+                with patch.object(portfolio, '_download_history', side_effect=MarketDataError('offline')):
+                    portfolio.refresh_market_data()
+
+                self.assertGreater(portfolio.prices.loc[:, 'AAA.WA'].notna().sum(), 0)
+                self.assertIn('AAA.WA', portfolio.market_errors)
+                self.assertIn('pamięci podręcznej', portfolio.market_status)
+                self.assertFalse(portfolio.get_current_composition().empty)
+
+    def test_delisted_ticker_uses_transaction_price_fallback_in_history(self):
+        source = transactions([
+            ('2026-01-01', 'PLN', 'DEPOSIT', 0, 100, 'PLN', 0),
+            ('2026-01-02', 'RAE.WA', 'BUY', 10, 2.0, 'PLN', 0),
+            ('2026-01-06', 'RAE.WA', 'SELL', 10, 3.0, 'PLN', 0),
+        ])
+        portfolio = Portfolio(source, refresh_prices=False)
+        with patch.object(portfolio, '_download_history', side_effect=MarketDataError('delisted')):
+            portfolio.refresh_market_data()
+
+        january_fourth = portfolio.prices.loc[pd.Timestamp('2026-01-04'), 'RAE.WA']
+        history = portfolio.get_portfolio_history().set_index('date')
+        self.assertAlmostEqual(float(january_fourth), 2.5)
+        self.assertFalse(pd.isna(history.loc[pd.Timestamp('2026-01-04'), 'portfolio_value']))
+        self.assertIn('RAE.WA', portfolio.estimated_tickers)
+        self.assertIn('szacunku', portfolio.market_status)
+
+    def test_empty_ohlc_does_not_reach_chart_consumer(self):
+        source = transactions([
+            ('2026-01-01', 'AAA.WA', 'BUY', 1, 10, 'PLN', 0),
+        ])
+        portfolio = Portfolio(source, refresh_prices=False)
+        with patch.object(portfolio, '_download_history', return_value=pd.DataFrame()):
+            result = portfolio.refresh_ticker_history_ohlc('AAA.WA')
+
+        self.assertTrue(result.empty)
+        self.assertIn('AAA.WA (OHLC)', portfolio.market_errors)
+
+    def test_database_transaction_crud_and_audit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original_db_file = database.DB_FILE
+            database.DB_FILE = os.path.join(temp_dir, 'test.duckdb')
+            try:
+                database.add_transactions('2026-01-01', 'AAA.WA', 'BUY', 1, 10)
+                buy_id = int(database.get_all_transactions().iloc[0]['id'])
+                database.update_transaction(buy_id, shares=2, price=11)
+                updated = database.get_all_transactions().iloc[0]
+                self.assertEqual(float(updated['shares']), 2.0)
+                self.assertEqual(float(updated['price']), 11.0)
+
+                database.add_transactions('2026-01-02', 'AAA.WA', 'SELL', 1, 12)
+                with self.assertRaisesRegex(ValueError, 'Sprzedaż ponad stan'):
+                    database.delete_transaction(buy_id)
+
+                sell_id = int(database.get_all_transactions().iloc[1]['id'])
+                database.delete_transaction(sell_id)
+                database.delete_transaction(buy_id)
+                self.assertTrue(database.get_all_transactions().empty)
+                audit = database.get_transaction_audit()
+                self.assertEqual(audit['action'].tolist(), ['UPDATE', 'DELETE', 'DELETE'])
+            finally:
+                database.DB_FILE = original_db_file
+
+    def test_current_price_request_has_timeout(self):
+        source = transactions([
+            ('2026-01-01', 'AAA.WA', 'BUY', 1, 10, 'PLN', 0),
+        ])
+        portfolio = Portfolio(source, refresh_prices=False)
+        response = Mock()
+        response.json.return_value = {
+            'chart': {'result': [{'meta': {'regularMarketPrice': 12.5}}]}
+        }
+        with patch.object(portfolio_module.requests, 'get', return_value=response) as request:
+            self.assertEqual(portfolio._download_current_price('AAA.WA'), 12.5)
+        self.assertEqual(request.call_args.kwargs['timeout'], portfolio_module.MARKET_REQUEST_TIMEOUT_SECONDS)
 
 
 if __name__ == '__main__':
