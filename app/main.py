@@ -185,8 +185,15 @@ class Dashboard:
     def build_transactions_table(self):
         if self.selected_ticker is None or self.selected_ticker not in self.portfolio.tickers:
             return
-        df_filtered = self.portfolio.transactions[self.portfolio.transactions['ticker'] == self.selected_ticker]
-        df_filtered['value'] = df_filtered['shares'] * df_filtered['price']
+        df_filtered = self.portfolio.transactions[
+            self.portfolio.transactions['ticker'] == self.selected_ticker
+        ].copy()
+        df_filtered['value'] = df_filtered['price']
+        security_operations = df_filtered['type'].isin(['BUY', 'SELL'])
+        df_filtered.loc[security_operations, 'value'] = (
+            df_filtered.loc[security_operations, 'shares']
+            * df_filtered.loc[security_operations, 'price']
+        )
         df_display = df_filtered[['date', 'type', 'ticker', 'shares', 'price', 'commission', 'value']]
         df_display = df_display.rename(
             columns={'date': 'Data', 'type': 'Typ', 'ticker': 'Ticker', 'shares': 'Ilość', 'price': 'Cena',
@@ -225,7 +232,7 @@ class Dashboard:
                     shares_input = ui.number(label='Ilość', precision=2).props('outlined').classes('bg-slate-800')
                 with ui.column().classes('gap-4'):
                     currency_input = ui.input(label='Waluta', value='PLN').props('outlined')
-                    price_input = ui.number(label='Cena', precision=2).props('outlined')
+                    price_input = ui.number(label='Cena / kwota', precision=2).props('outlined')
                     commission_input = ui.number(label='Prowizja', precision=2).props('outlined')
                     ui.button('Dodaj', on_click=lambda: self._handle_insert_transaction(
                         date_input.value,
@@ -287,9 +294,21 @@ class Dashboard:
 
     def _handle_insert_transaction(self, date_input, ticker_input, type_input, shares_input, price_input,
                                    currency_input, commission_input):
-        add_transactions(date_input, ticker_input, type_input, shares_input, price_input, currency_input,
-                         commission_input)
-        self._update_state()
+        try:
+            add_transactions(date_input, ticker_input, type_input, shares_input, price_input, currency_input,
+                             commission_input)
+        except Exception as ex:
+            ui.notify(f'Nie dodano transakcji: {ex}', color='red', duration=10.0)
+            return
+        try:
+            self._update_state()
+        except Exception as ex:
+            ui.notify(
+                f'Transakcja została dodana, ale nie udało się odświeżyć panelu: {ex}',
+                color='red',
+                duration=10.0,
+            )
+            return
         ui.notify('Transakcja została pomyślnie dodana!', color='green')
 
     def _handle_refresh(self):
@@ -336,10 +355,19 @@ class Dashboard:
             if 'date' in df.columns:
                 df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
             add_transactions_df(df)
-            self._update_state()
-            ui.notify(f'Pomyślnie załadowano {len(df)} transakcji!', color='green')
         except Exception as ex:
             ui.notify(f'Błąd podczas wczytywania pliku: {ex}', color='red', duration=10.0)
+            return
+        try:
+            self._update_state()
+        except Exception as ex:
+            ui.notify(
+                f'Transakcje zostały dodane, ale nie udało się odświeżyć panelu: {ex}',
+                color='red',
+                duration=10.0,
+            )
+            return
+        ui.notify(f'Pomyślnie załadowano {len(df)} transakcji!', color='green')
 
     ### ---Build UI--- ###
 
