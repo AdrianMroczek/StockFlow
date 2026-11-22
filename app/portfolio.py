@@ -7,10 +7,8 @@ from pathlib import Path
 
 from database import get_all_transactions
 from transaction_rules import (
-    BUY,
     DEPOSIT,
     SECURITY_OPERATION_TYPES,
-    SELL,
     WITHDRAW,
     cash_change,
     share_change,

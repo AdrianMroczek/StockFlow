@@ -1,5 +1,6 @@
 import json
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 import duckdb
@@ -11,6 +12,7 @@ from transaction_rules import REQUIRED_COLUMNS, prepare_transactions, validate_n
 BASE_DIR = Path(__file__).parent.parent
 DB_FILE = str(BASE_DIR / 'data' / 'stockflow.duckdb')
 TRANSACTION_COLUMNS = list(REQUIRED_COLUMNS)
+EXPORT_SCHEMA_VERSION = 1
 
 
 @contextmanager
@@ -23,6 +25,7 @@ def database_connection():
 
 
 def get_connection():
+    Path(DB_FILE).parent.mkdir(parents=True, exist_ok=True)
     return duckdb.connect(DB_FILE)
 
 
@@ -96,6 +99,28 @@ def get_all_transactions():
     init_db()
     with database_connection() as conn:
         return conn.execute("SELECT * FROM transactions ORDER BY date ASC, id ASC").df()
+
+
+def _export_transactions_frame():
+    transactions = get_all_transactions()[TRANSACTION_COLUMNS].copy()
+    if not transactions.empty:
+        transactions['date'] = pd.to_datetime(transactions['date']).dt.strftime('%Y-%m-%d')
+    return transactions
+
+
+def export_transactions_json():
+    payload = {
+        'schema_version': EXPORT_SCHEMA_VERSION,
+        'exported_at': datetime.now(UTC).isoformat(),
+        'transactions': _export_transactions_frame().to_dict(orient='records'),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2, default=float)
+
+
+def export_transactions_csv():
+    transactions = _export_transactions_frame()
+    transactions.insert(0, 'schema_version', EXPORT_SCHEMA_VERSION)
+    return transactions.to_csv(index=False, lineterminator='\n')
 
 
 def _serialize_transaction(transaction):

@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sys
@@ -11,10 +12,10 @@ import pandas as pd
 APP_DIR = Path(__file__).resolve().parents[1] / 'app'
 sys.path.insert(0, str(APP_DIR))
 
-import database
-import main as main_module
-import portfolio as portfolio_module
-from portfolio import MarketDataError, Portfolio
+import database  # noqa: E402
+import main as main_module  # noqa: E402
+import portfolio as portfolio_module  # noqa: E402
+from portfolio import MarketDataError, Portfolio  # noqa: E402
 
 
 COLUMNS = ['date', 'ticker', 'type', 'shares', 'price', 'currency', 'commission']
@@ -95,6 +96,56 @@ class PortfolioTransactionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Sprzedaż ponad stan'):
                     database.add_transactions('2026-01-02', 'AAA.WA', 'SELL', 2, 10)
                 self.assertEqual(len(database.get_all_transactions()), 1)
+            finally:
+                database.DB_FILE = original_db_file
+
+    def test_database_creates_missing_data_directory(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original_db_file = database.DB_FILE
+            database.DB_FILE = str(Path(temp_dir) / 'missing' / 'stockflow.duckdb')
+            try:
+                database.init_db()
+                self.assertTrue(Path(database.DB_FILE).parent.is_dir())
+                self.assertTrue(Path(database.DB_FILE).is_file())
+            finally:
+                database.DB_FILE = original_db_file
+
+    def test_transaction_exports_are_versioned_and_round_trip_as_csv(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original_db_file = database.DB_FILE
+            source_db = Path(temp_dir) / 'source' / 'stockflow.duckdb'
+            target_db = Path(temp_dir) / 'target' / 'stockflow.duckdb'
+            database.DB_FILE = str(source_db)
+            try:
+                empty_payload = json.loads(database.export_transactions_json())
+                empty_csv = pd.read_csv(io.StringIO(database.export_transactions_csv()))
+                self.assertEqual(empty_payload['transactions'], [])
+                self.assertTrue(empty_csv.empty)
+                self.assertIn('schema_version', empty_csv.columns)
+
+                database.add_transactions('2026-01-01', 'SPÓŁKA.WA', 'BUY', 2, 10, commission=1)
+                csv_content = database.export_transactions_csv()
+                payload = json.loads(database.export_transactions_json())
+
+                self.assertEqual(payload['schema_version'], database.EXPORT_SCHEMA_VERSION)
+                self.assertIn('exported_at', payload)
+                self.assertEqual(payload['transactions'][0]['date'], '2026-01-01')
+                self.assertEqual(payload['transactions'][0]['ticker'], 'SPÓŁKA.WA')
+                self.assertNotIn('id', payload['transactions'][0])
+
+                exported_csv = pd.read_csv(io.StringIO(csv_content))
+                self.assertEqual(
+                    set(exported_csv['schema_version']),
+                    {database.EXPORT_SCHEMA_VERSION},
+                )
+                self.assertNotIn('id', exported_csv.columns)
+                self.assertIn('SPÓŁKA.WA', csv_content)
+
+                database.DB_FILE = str(target_db)
+                database.add_transactions_df(exported_csv)
+                restored = database.get_all_transactions()
+                self.assertEqual(restored['ticker'].tolist(), ['SPÓŁKA.WA'])
+                self.assertEqual(float(restored.iloc[0]['commission']), 1.0)
             finally:
                 database.DB_FILE = original_db_file
 
