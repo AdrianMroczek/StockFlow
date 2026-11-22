@@ -12,6 +12,7 @@ APP_DIR = Path(__file__).resolve().parents[1] / 'app'
 sys.path.insert(0, str(APP_DIR))
 
 import database
+import main as main_module
 import portfolio as portfolio_module
 from portfolio import MarketDataError, Portfolio
 
@@ -255,6 +256,49 @@ class PortfolioTransactionTests(unittest.TestCase):
                 self.assertEqual(audit['action'].tolist(), ['UPDATE', 'DELETE', 'DELETE'])
             finally:
                 database.DB_FILE = original_db_file
+
+    def test_transaction_filters_are_combined_and_inclusive(self):
+        source = transactions([
+            ('2026-01-01', 'AAA.WA', 'BUY', 1, 10, 'PLN', 0),
+            ('2026-01-02', 'PKO.WA', 'BUY', 1, 20, 'PLN', 0),
+            ('2026-01-03', 'PKO.WA', 'SELL', 1, 22, 'PLN', 0),
+            ('2026-01-04', 'PLN', 'DEPOSIT', 0, 100, 'PLN', 0),
+        ])
+
+        result = main_module.filter_transactions(
+            source,
+            start_date='2026-01-02',
+            end_date='2026-01-03',
+            ticker='pko',
+            operation_type='SELL',
+        )
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result.iloc[0]['date'], '2026-01-03')
+        self.assertEqual(result.iloc[0]['ticker'], 'PKO.WA')
+
+    def test_transaction_fields_follow_operation_type(self):
+        self.assertEqual(main_module.transaction_field_config('BUY')['price_label'], 'Cena za jednostkę')
+        self.assertTrue(main_module.transaction_field_config('BUY')['show_shares'])
+        self.assertTrue(main_module.transaction_field_config('DIVIDEND')['show_ticker'])
+        self.assertFalse(main_module.transaction_field_config('DIVIDEND')['show_shares'])
+        self.assertFalse(main_module.transaction_field_config('DEPOSIT')['show_ticker'])
+        self.assertEqual(
+            main_module.normalize_transaction_form_values('WITHDRAW', 'AAA.WA', 4, 2),
+            ('PLN', 0.0, 0.0),
+        )
+
+    def test_market_cache_timestamp_is_exposed(self):
+        source = transactions([('2026-01-01', 'PLN', 'DEPOSIT', 0, 100, 'PLN', 0)])
+        cache = {
+            'prices_updated_at': '2026-01-10T12:30:00+00:00',
+        }
+        cache_file = portfolio_module.MARKET_CACHE_FILE
+        cache_file.write_text(json.dumps(cache), encoding='utf-8')
+
+        portfolio = Portfolio(source, refresh_prices=False)
+
+        self.assertEqual(portfolio.market_updated_at.isoformat(), '2026-01-10T12:30:00+00:00')
 
     def test_current_price_request_has_timeout(self):
         source = transactions([
