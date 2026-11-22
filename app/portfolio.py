@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -82,14 +83,24 @@ class Portfolio:
 
     def _save_market_cache(self):
         MARKET_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        temporary_file = MARKET_CACHE_FILE.with_suffix('.tmp')
+        temporary_file = None
         try:
-            with temporary_file.open('w', encoding='utf-8') as cache_file:
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                encoding='utf-8',
+                dir=MARKET_CACHE_FILE.parent,
+                prefix=f'{MARKET_CACHE_FILE.name}.',
+                suffix='.tmp',
+                delete=False,
+            ) as cache_file:
+                temporary_file = Path(cache_file.name)
                 json.dump(self._market_cache, cache_file, ensure_ascii=False, indent=2)
             os.replace(temporary_file, MARKET_CACHE_FILE)
-        except OSError as ex:
+        except (OSError, TypeError, ValueError) as ex:
             LOGGER.warning('Nie udało się zapisać cache notowań: %s', ex)
-            temporary_file.unlink(missing_ok=True)
+        finally:
+            if temporary_file is not None:
+                temporary_file.unlink(missing_ok=True)
 
     def _load_cached_prices(self):
         price_cache = self._market_cache.get('prices', {})
@@ -175,6 +186,9 @@ class Portfolio:
         LOGGER.warning('%s', message)
 
     def refresh_market_data(self):
+        estimated_columns = list(self.estimated_tickers)
+        if estimated_columns:
+            self.prices = self.prices.drop(columns=estimated_columns, errors='ignore')
         self.market_errors = {}
         self.cached_tickers = set()
         self.estimated_tickers = set()
@@ -350,7 +364,6 @@ class Portfolio:
             self._market_cache.setdefault('ohlc', {})[ticker] = records
             self._market_cache.setdefault('ohlc_updated_at', {})[ticker] = pd.Timestamp.now('UTC').isoformat()
             self._save_market_cache()
-            self.market_errors.pop(ticker, None)
             self.market_errors.pop(f'{ticker} (OHLC)', None)
             return ohlc_data
         except Exception as ex:

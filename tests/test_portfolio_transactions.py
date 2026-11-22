@@ -24,6 +24,14 @@ def transactions(rows):
 
 
 class PortfolioTransactionTests(unittest.TestCase):
+    def setUp(self):
+        self.cache_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.cache_directory.cleanup)
+        cache_path = Path(self.cache_directory.name) / 'market_cache.json'
+        cache_patcher = patch.object(portfolio_module, 'MARKET_CACHE_FILE', cache_path)
+        cache_patcher.start()
+        self.addCleanup(cache_patcher.stop)
+
     @staticmethod
     def fake_prices(portfolio):
         return pd.DataFrame(
@@ -180,6 +188,37 @@ class PortfolioTransactionTests(unittest.TestCase):
         self.assertFalse(pd.isna(history.loc[pd.Timestamp('2026-01-04'), 'portfolio_value']))
         self.assertIn('RAE.WA', portfolio.estimated_tickers)
         self.assertIn('szacunku', portfolio.market_status)
+
+    def test_repeated_outage_keeps_estimates_out_of_market_cache(self):
+        source = transactions([
+            ('2026-01-01', 'AAA.WA', 'BUY', 1, 10, 'PLN', 0),
+            ('2026-01-03', 'AAA.WA', 'SELL', 1, 12, 'PLN', 0),
+        ])
+        portfolio = Portfolio(source, refresh_prices=False)
+        with patch.object(portfolio, '_download_history', side_effect=MarketDataError('delisted')):
+            portfolio.refresh_market_data()
+            portfolio.refresh_market_data()
+
+        self.assertIn('AAA.WA', portfolio.estimated_tickers)
+        self.assertNotIn('AAA.WA', portfolio._market_cache.get('prices', {}))
+        self.assertIn('szacunku', portfolio.market_status)
+
+    def test_successful_ohlc_refresh_preserves_valuation_error(self):
+        source = transactions([
+            ('2026-01-01', 'AAA.WA', 'BUY', 1, 10, 'PLN', 0),
+        ])
+        portfolio = Portfolio(source, refresh_prices=False)
+        portfolio.market_errors['AAA.WA'] = 'valuation unavailable'
+        ohlc = pd.DataFrame(
+            {'Open': [10.0], 'High': [11.0], 'Low': [9.0], 'Close': [10.5]},
+            index=pd.DatetimeIndex(['2026-01-01']),
+        )
+        with patch.object(portfolio, '_download_history', return_value=ohlc):
+            result = portfolio.refresh_ticker_history_ohlc('AAA.WA')
+
+        self.assertFalse(result.empty)
+        self.assertIn('AAA.WA', portfolio.market_errors)
+        self.assertNotIn('AAA.WA (OHLC)', portfolio.market_errors)
 
     def test_empty_ohlc_does_not_reach_chart_consumer(self):
         source = transactions([

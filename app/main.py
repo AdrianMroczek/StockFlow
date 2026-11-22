@@ -391,6 +391,8 @@ class Dashboard:
             while True:
                 portfolio = self.portfolio
                 await asyncio.to_thread(portfolio.refresh_market_data)
+                if portfolio is not self.portfolio:
+                    continue
                 if self.selected_ticker:
                     await asyncio.to_thread(
                         portfolio.refresh_ticker_history_ohlc,
