@@ -16,6 +16,8 @@ from database import (
     add_transactions,
     add_transactions_df,
     delete_transaction,
+    export_transactions_csv,
+    export_transactions_json,
     get_all_transactions,
     init_db,
     update_transaction,
@@ -465,6 +467,21 @@ class Dashboard:
             ui.upload(on_upload=self._handle_csv_upload, auto_upload=True).classes('max-w-full').props(
                 'color=blue-grey-9 text-white')
 
+    def build_export_form(self):
+        with ui.card().classes('w-72 bg-slate-800 text-white mt-4'):
+            ui.label('Eksportuj transakcje').classes('text-lg font-bold mb-2')
+            with ui.row().classes('gap-2'):
+                ui.button(
+                    'CSV',
+                    on_click=lambda: self._download_transaction_export('csv'),
+                    color='blue-grey-9',
+                )
+                ui.button(
+                    'JSON',
+                    on_click=lambda: self._download_transaction_export('json'),
+                    color='blue-grey-9',
+                )
+
     def build_main_chart_days_controls(self):
         with ui.row().classes('w-auto gap-4 mb-4'):
             ui.select(value=self.selected_days, options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 9999: 'All'},
@@ -550,6 +567,25 @@ class Dashboard:
             self.build_best_worst_transactions.refresh()
         except Exception as ex:
             ui.notify(f'Nie udało się odświeżyć danych rynku: {ex}', color='red', duration=10.0)
+
+    def _download_transaction_export(self, file_format):
+        try:
+            if file_format == 'csv':
+                ui.download(
+                    export_transactions_csv(),
+                    filename='stockflow_transactions.csv',
+                    media_type='text/csv;charset=utf-8',
+                )
+            elif file_format == 'json':
+                ui.download(
+                    export_transactions_json(),
+                    filename='stockflow_transactions.json',
+                    media_type='application/json;charset=utf-8',
+                )
+            else:
+                raise ValueError(f'Nieobsługiwany format eksportu: {file_format}')
+        except Exception as ex:
+            ui.notify(f'Nie udało się wyeksportować danych: {ex}', color='red', duration=10.0)
 
     def _handle_insert_transaction(self, date_input, ticker_input, type_input, shares_input, price_input,
                                    currency_input, commission_input):
@@ -768,6 +804,7 @@ class Dashboard:
                 with ui.row().classes('w-full flex-nowrap'):
                     self.build_insert_transaction_form()
                     self.build_csv_upload_form()
+                    self.build_export_form()
                     self.build_refresh_button()
                 with ui.card().classes('w-full bg-slate-800 text-white mt-4'):
                     ui.label('Zarządzanie transakcjami').classes('text-lg font-bold mb-3')
