@@ -1,3 +1,10 @@
+import json
+import logging
+import os
+import tempfile
+import time
+from pathlib import Path
+
 from database import get_all_transactions
 from transaction_rules import (
     BUY,
@@ -9,17 +16,35 @@ from transaction_rules import (
     share_change,
     validate_no_oversell,
 )
+from constants import (
+    DEFAULT_CURRENCY,
+    MARKET_DOWNLOAD_RETRIES,
+    MARKET_HISTORY_PERIOD,
+    MARKET_REQUEST_TIMEOUT_SECONDS,
+    MARKET_RETRY_DELAY_SECONDS,
+    SHARE_TOLERANCE,
+    YAHOO_CHART_URL,
+    YAHOO_HEADERS,
+)
 import yfinance as yf
 import pandas as pd
 import requests
 
+BASE_DIR = Path(__file__).parent.parent
+MARKET_CACHE_FILE = BASE_DIR / 'data' / 'market_cache.json'
+LOGGER = logging.getLogger(__name__)
+
+
+class MarketDataError(RuntimeError):
+    pass
+
 
 class Portfolio:
-    def __init__(self, df_transactions):
+    def __init__(self, df_transactions, refresh_prices=True):
         self.transactions = validate_no_oversell(df_transactions)
         security_transactions = self.transactions[
             self.transactions['type'].isin(SECURITY_OPERATION_TYPES)
-        ]
+        ].copy()
         self.tickers = security_transactions['ticker'].unique().tolist()
 
         today = pd.Timestamp.today().normalize()
@@ -34,38 +59,219 @@ class Portfolio:
             start=first_transaction_date,
             end=max(today, last_transaction_date),
         )
+        self.market_errors = {}
+        self.cached_tickers = set()
+        self.estimated_tickers = set()
+        self._market_cache = self._load_market_cache()
+        self.prices = self._load_cached_prices()
+        if refresh_prices:
+            self.refresh_market_data()
+
+    @staticmethod
+    def _load_market_cache():
+        try:
+            with MARKET_CACHE_FILE.open(encoding='utf-8') as cache_file:
+                cache = json.load(cache_file)
+            if not isinstance(cache, dict):
+                raise ValueError('Cache nie jest obiektem JSON')
+            return cache
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, json.JSONDecodeError) as ex:
+            LOGGER.warning('Nie udało się odczytać cache notowań: %s', ex)
+            return {}
+
+    def _save_market_cache(self):
+        MARKET_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary_file = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                encoding='utf-8',
+                dir=MARKET_CACHE_FILE.parent,
+                prefix=f'{MARKET_CACHE_FILE.name}.',
+                suffix='.tmp',
+                delete=False,
+            ) as cache_file:
+                temporary_file = Path(cache_file.name)
+                json.dump(self._market_cache, cache_file, ensure_ascii=False, indent=2)
+            os.replace(temporary_file, MARKET_CACHE_FILE)
+        except (OSError, TypeError, ValueError) as ex:
+            LOGGER.warning('Nie udało się zapisać cache notowań: %s', ex)
+        finally:
+            if temporary_file is not None:
+                temporary_file.unlink(missing_ok=True)
+
+    def _load_cached_prices(self):
+        price_cache = self._market_cache.get('prices', {})
+        prices = {}
+        for ticker in self.tickers:
+            records = price_cache.get(ticker, [])
+            if not isinstance(records, list) or not records:
+                continue
+            try:
+                frame = pd.DataFrame(records)
+                series = pd.Series(
+                    pd.to_numeric(frame['price'], errors='raise').to_numpy(),
+                    index=pd.DatetimeIndex(pd.to_datetime(frame['date'], errors='raise')).normalize(),
+                    dtype=float,
+                    name=ticker,
+                ).sort_index().groupby(level=0).last()
+                if not series.empty:
+                    prices[ticker] = series
+                    self.cached_tickers.add(ticker)
+            except (KeyError, TypeError, ValueError) as ex:
+                LOGGER.warning('Pominięto uszkodzony cache cen dla %s: %s', ticker, ex)
+
+        if not prices:
+            return pd.DataFrame(index=self.history_index)
+        return self._prepare_price_frame(prices)
+
+    def _prepare_price_frame(self, prices):
+        return pd.DataFrame(prices).reindex(
+            index=self.history_index,
+            columns=self.tickers,
+        ).ffill().bfill()
+
+    @staticmethod
+    def _run_with_retries(operation, description):
+        last_error = None
+        for attempt in range(MARKET_DOWNLOAD_RETRIES + 1):
+            try:
+                return operation()
+            except Exception as ex:
+                last_error = ex
+                if attempt < MARKET_DOWNLOAD_RETRIES:
+                    time.sleep(MARKET_RETRY_DELAY_SECONDS * (attempt + 1))
+        raise MarketDataError(f'{description}: {last_error}') from last_error
+
+    def _download_history(self, ticker, **kwargs):
+        def download():
+            data = yf.download(
+                ticker,
+                progress=False,
+                timeout=MARKET_REQUEST_TIMEOUT_SECONDS,
+                threads=False,
+                **kwargs,
+            )
+            if data is None or data.empty:
+                raise MarketDataError('dostawca nie zwrócił danych')
+            if isinstance(data.columns, pd.MultiIndex):
+                data = data.xs(ticker, axis=1, level=1)
+            return data.copy()
+
+        return self._run_with_retries(download, f'Pobieranie notowań {ticker} nie powiodło się')
+
+    def _download_current_price(self, ticker):
+        def request_price():
+            response = requests.get(
+                YAHOO_CHART_URL.format(ticker=ticker),
+                headers=YAHOO_HEADERS,
+                timeout=MARKET_REQUEST_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            result = response.json().get('chart', {}).get('result')
+            if not result:
+                raise MarketDataError('brak aktualnej ceny w odpowiedzi')
+            price = float(result[0]['meta']['regularMarketPrice'])
+            if pd.isna(price) or price <= 0:
+                raise MarketDataError('nieprawidłowa aktualna cena')
+            return price
+
+        return self._run_with_retries(request_price, f'Pobieranie aktualnej ceny {ticker} nie powiodło się')
+
+    def _record_market_error(self, ticker, ex):
+        message = str(ex)
+        self.market_errors[ticker] = message
+        LOGGER.warning('%s', message)
+
+    def refresh_market_data(self):
+        estimated_columns = list(self.estimated_tickers)
+        if estimated_columns:
+            self.prices = self.prices.drop(columns=estimated_columns, errors='ignore')
+        self.market_errors = {}
+        self.cached_tickers = set()
+        self.estimated_tickers = set()
         self.prices = self._fetch_and_prepare_prices()
+        self._market_cache['prices_updated_at'] = pd.Timestamp.now('UTC').isoformat()
+        self._save_market_cache()
+        return not self.market_errors
+
+    def _transaction_price_fallback(self, ticker):
+        trades = self.transactions[
+            self.transactions['ticker'].eq(ticker)
+            & self.transactions['type'].isin(SECURITY_OPERATION_TYPES)
+            & self.transactions['shares'].gt(0)
+            & self.transactions['price'].gt(0)
+        ][['date', 'shares', 'price']].copy()
+        if trades.empty:
+            return pd.Series(dtype=float, name=ticker)
+
+        trades['date'] = pd.to_datetime(trades['date']).dt.normalize()
+        trades = trades.assign(value=trades['shares'] * trades['price'])
+        daily = trades.groupby('date').agg(
+            value=('value', 'sum'),
+            shares=('shares', 'sum'),
+        )
+        observed = daily['value'].div(daily['shares']).rename(ticker)
+        return observed.reindex(self.history_index).interpolate(method='time').ffill().bfill().dropna()
+
+    def _fallback_price_series(self, ticker):
+        fallback = self._transaction_price_fallback(ticker)
+        if not fallback.empty:
+            self.estimated_tickers.add(ticker)
+        return fallback
 
     def _fetch_and_prepare_prices(self):
         if not self.tickers:
             return pd.DataFrame(index=self.history_index)
-        prices_dict = {}
-        headers = {'User-Agent': 'Mozilla/5.0'}
-        full_idx = self.history_index
+
+        prices = {}
         for ticker in self.tickers:
             try:
-                data = yf.download(ticker, start=self.start_date, progress=False)['Close']
-                if not data.empty:
-                    if isinstance(data, pd.DataFrame):
-                        data = data.iloc[:, 0]
-                    data.index = data.index.tz_localize(None)
-                    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
-                    response = requests.get(url, headers=headers)
-                    if response.status_code == 200:
-                        data_json = response.json()
-                        current_price = float(data_json['chart']['result'][0]['meta']['regularMarketPrice'])
-                        today = pd.Timestamp.today().normalize()
-                        data.loc[today] = current_price
+                history = self._download_history(ticker, start=self.start_date)
+                if 'Close' not in history:
+                    raise MarketDataError('brak kolumny Close')
+                series = history['Close'].copy()
+                if isinstance(series, pd.DataFrame):
+                    series = series.iloc[:, 0].copy()
+                series.index = pd.to_datetime(series.index).tz_localize(None).normalize()
+                series = pd.to_numeric(series, errors='coerce').dropna()
+                if series.empty:
+                    raise MarketDataError('brak poprawnych cen Close')
+                try:
+                    series.loc[pd.Timestamp.today().normalize()] = self._download_current_price(ticker)
+                except Exception as ex:
+                    self._record_market_error(f'{ticker} (cena bieżąca)', ex)
+                prices[ticker] = series
+            except Exception as ex:
+                self._record_market_error(ticker, ex)
+                cached = self.prices.get(ticker) if ticker in self.prices else None
+                if cached is not None and cached.dropna().any():
+                    prices[ticker] = cached.dropna().copy()
+                    self.cached_tickers.add(ticker)
+                else:
+                    fallback = self._fallback_price_series(ticker)
+                    if not fallback.empty:
+                        prices[ticker] = fallback
 
-                    prices_dict[ticker] = data
-            except Exception:
-                pass
-        prices = pd.DataFrame(prices_dict)
-        if prices.empty:
-            return pd.DataFrame(index=full_idx)
-        prices = prices.reindex(full_idx)
-        prices = prices.ffill().bfill()
-        return prices
+        if prices:
+            prepared = self._prepare_price_frame(prices)
+            fresh_prices = {
+                ticker: series
+                for ticker, series in prices.items()
+                if ticker not in self.estimated_tickers
+            }
+            if fresh_prices:
+                self._market_cache['prices'] = {
+                    ticker: [
+                        {'date': index.strftime('%Y-%m-%d'), 'price': float(price)}
+                        for index, price in series.dropna().items()
+                    ]
+                    for ticker, series in fresh_prices.items()
+                }
+            return prepared
+        return pd.DataFrame(index=self.history_index)
 
     def _get_free_cash_history(self):
         available_cash = pd.Series(0.0, index=self.history_index)
@@ -114,18 +320,84 @@ class Portfolio:
             drop=True)
         return trades_profit_loss_df
 
-    def get_ticker_history_ohlc(self, ticker):
+    def _load_cached_ohlc(self, ticker):
+        records = self._market_cache.get('ohlc', {}).get(ticker, [])
+        if not isinstance(records, list) or not records:
+            return pd.DataFrame()
+        try:
+            frame = pd.DataFrame(records)
+            frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop('date'), errors='raise')).normalize()
+            required = ['Open', 'High', 'Low', 'Close']
+            if not set(required).issubset(frame.columns):
+                raise ValueError('brak wymaganych kolumn OHLC')
+            frame = frame[required].apply(pd.to_numeric, errors='coerce').copy()
+            return frame.dropna(subset=required, how='all')
+        except (KeyError, TypeError, ValueError) as ex:
+            self._record_market_error(f'{ticker} (cache OHLC)', ex)
+            return pd.DataFrame()
+
+    def refresh_ticker_history_ohlc(self, ticker):
         if ticker not in self.tickers:
             raise ValueError(f"Ticker '{ticker}' not found in the portfolio.")
-        ohlc_data = yf.download(ticker, period="5y", progress=False)
-        if isinstance(ohlc_data.columns, pd.MultiIndex):
-            ohlc_data = ohlc_data.xs(ticker, axis=1, level=1)
-        ohlc_data.index = ohlc_data.index.tz_localize(None)
-        ohlc_data['Close'] = ohlc_data['Close'].ffill().bfill()
-        for col in ['Open', 'High', 'Low']:
-            ohlc_data[col] = ohlc_data[col].fillna(ohlc_data['Close'])
+        try:
+            ohlc_data = self._download_history(ticker, period=MARKET_HISTORY_PERIOD).copy()
+            required = ['Open', 'High', 'Low', 'Close']
+            missing = [column for column in required if column not in ohlc_data]
+            if missing:
+                raise MarketDataError(f"brak kolumn OHLC: {', '.join(missing)}")
+            ohlc_data.index = pd.to_datetime(ohlc_data.index).tz_localize(None).normalize()
+            ohlc_data = ohlc_data[required].apply(pd.to_numeric, errors='coerce').copy()
+            close = ohlc_data['Close'].ffill().bfill()
+            ohlc_data = ohlc_data.assign(
+                Close=close,
+                Open=ohlc_data['Open'].fillna(close),
+                High=ohlc_data['High'].fillna(close),
+                Low=ohlc_data['Low'].fillna(close),
+            )
+            ohlc_data = ohlc_data.dropna(subset=required)
+            if ohlc_data.empty:
+                raise MarketDataError('dostawca zwrócił pusty zestaw OHLC')
+            records = [
+                {'date': index.strftime('%Y-%m-%d'), **row.to_dict()}
+                for index, row in ohlc_data.iterrows()
+            ]
+            self._market_cache.setdefault('ohlc', {})[ticker] = records
+            self._market_cache.setdefault('ohlc_updated_at', {})[ticker] = pd.Timestamp.now('UTC').isoformat()
+            self._save_market_cache()
+            self.market_errors.pop(f'{ticker} (OHLC)', None)
+            return ohlc_data
+        except Exception as ex:
+            self._record_market_error(f'{ticker} (OHLC)', ex)
+            return self._load_cached_ohlc(ticker)
 
-        return ohlc_data
+    def get_ticker_history_ohlc(self, ticker):
+        return self._load_cached_ohlc(ticker).copy()
+
+    @property
+    def has_open_holdings(self):
+        for ticker in self.tickers:
+            ticker_transactions = self.transactions[
+                (self.transactions['ticker'] == ticker)
+                & self.transactions['type'].isin(SECURITY_OPERATION_TYPES)
+            ]
+            shares = sum(share_change(row) for _, row in ticker_transactions.iterrows())
+            if shares > SHARE_TOLERANCE:
+                return True
+        return False
+
+    @property
+    def market_status(self):
+        if self.estimated_tickers:
+            tickers = ', '.join(sorted(self.estimated_tickers))
+            return f'Brak notowań rynkowych dla: {tickers}. Wykres używa szacunku z cen transakcyjnych.'
+        if not self.market_errors:
+            return None
+        if not self.has_open_holdings:
+            return 'Nie udało się zaktualizować historii cen, ale brak otwartych pozycji nie wpływa na bieżącą wycenę.'
+        if self.prices.notna().to_numpy().any():
+            cache_suffix = ' z pamięci podręcznej' if self.cached_tickers else ''
+            return f'Błąd aktualizacji rynku. Wyświetlane są ostatnie dostępne notowania{cache_suffix}.'
+        return 'Nie udało się pobrać notowań rynku. Wycena portfela jest niedostępna.'
 
     def get_portfolio_history(self):
         if self.transactions.empty:
@@ -143,7 +415,7 @@ class Portfolio:
 
         shares_history = shares_history.cumsum()
         prices = self.prices.reindex(index=self.history_index, columns=self.tickers)
-        missing_prices = (shares_history.abs() > 1e-9) & (~prices.notna() | (prices <= 0))
+        missing_prices = (shares_history.abs() > SHARE_TOLERANCE) & (~prices.notna() | (prices <= 0))
         prices = prices.fillna(0.0)
         total_stock_value = (shares_history * prices).sum(axis=1)
         has_missing_prices = missing_prices.any(axis=1)
@@ -187,7 +459,7 @@ class Portfolio:
         composition = []
         has_unpriced_holding = False
         for ticker, shares in current_shares.items():
-            if shares > 1e-9:
+            if shares > SHARE_TOLERANCE:
                 price = float(latest_prices.get(ticker, 0.0))
                 if pd.isna(price) or price <= 0:
                     has_unpriced_holding = True
@@ -205,7 +477,7 @@ class Portfolio:
         available_funds = float(self._get_free_cash_history().iloc[-1])
         if available_funds > 0:
             composition.append({
-                'ticker': 'PLN',
+                'ticker': DEFAULT_CURRENCY,
                 'shares': available_funds,
                 'price': 1.0,
                 'value': available_funds
