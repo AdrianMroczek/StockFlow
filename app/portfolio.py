@@ -63,6 +63,7 @@ class Portfolio:
         self.cached_tickers = set()
         self.estimated_tickers = set()
         self._market_cache = self._load_market_cache()
+        self.market_updated_at = self._load_market_updated_at()
         self.prices = self._load_cached_prices()
         if refresh_prices:
             self.refresh_market_data()
@@ -101,6 +102,19 @@ class Portfolio:
         finally:
             if temporary_file is not None:
                 temporary_file.unlink(missing_ok=True)
+
+    def _load_market_updated_at(self):
+        value = self._market_cache.get('prices_updated_at')
+        if not value:
+            return None
+        try:
+            timestamp = pd.Timestamp(value)
+            if pd.isna(timestamp):
+                return None
+            return timestamp.tz_localize('UTC') if timestamp.tzinfo is None else timestamp.tz_convert('UTC')
+        except (TypeError, ValueError):
+            LOGGER.warning('Pominięto uszkodzony znacznik aktualizacji cen: %s', value)
+            return None
 
     def _load_cached_prices(self):
         price_cache = self._market_cache.get('prices', {})
@@ -193,7 +207,8 @@ class Portfolio:
         self.cached_tickers = set()
         self.estimated_tickers = set()
         self.prices = self._fetch_and_prepare_prices()
-        self._market_cache['prices_updated_at'] = pd.Timestamp.now('UTC').isoformat()
+        self.market_updated_at = pd.Timestamp.now('UTC')
+        self._market_cache['prices_updated_at'] = self.market_updated_at.isoformat()
         self._save_market_cache()
         return not self.market_errors
 
