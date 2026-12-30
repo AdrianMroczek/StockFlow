@@ -1,10 +1,8 @@
 import asyncio
 from contextlib import contextmanager
 
-from nicegui import ui
 import pandas as pd
 import plotly.graph_objects as go
-
 from constants import (
     DEFAULT_CHART_DAYS,
     DEFAULT_CURRENCY,
@@ -16,13 +14,19 @@ from constants import (
 from database import (
     add_transactions,
     add_transactions_df,
+    count_portfolio_transactions,
+    create_portfolio,
+    delete_portfolio,
     delete_transaction,
     export_transactions_csv,
     export_transactions_json,
     get_all_transactions,
     init_db,
+    list_portfolios,
+    rename_portfolio,
     update_transaction,
 )
+from nicegui import ui
 from portfolio import Portfolio
 from transaction_rules import (
     BUY,
@@ -111,7 +115,18 @@ class Dashboard:
         self.transaction_filter_end = None
         self.transaction_filter_ticker = ""
         self.transaction_filter_type = "ALL"
+        self.portfolios = list_portfolios()
+        self.active_portfolio_id = (
+            int(self.portfolios.iloc[0]["id"]) if not self.portfolios.empty else None
+        )
         self._update_state(refresh_ui=False)
+
+    @property
+    def active_portfolio_name(self):
+        if self.active_portfolio_id is None or self.portfolios.empty:
+            return None
+        match = self.portfolios[self.portfolios["id"].eq(self.active_portfolio_id)]
+        return str(match.iloc[0]["name"]) if not match.empty else None
 
     def _apply_portfolio_state(self):
         self.df_history = self.portfolio.get_portfolio_history()
@@ -136,14 +151,34 @@ class Dashboard:
             self.selected_ticker = None
 
     def _update_state(self, refresh_ui=True):
-        self.transactions = get_all_transactions()
+        self.portfolios = list_portfolios()
+        portfolio_ids = [int(value) for value in self.portfolios["id"].tolist()]
+        if self.active_portfolio_id not in portfolio_ids:
+            self.active_portfolio_id = portfolio_ids[0] if portfolio_ids else None
+        if self.active_portfolio_id is None:
+            self.transactions = pd.DataFrame(
+                columns=[
+                    "id",
+                    "portfolio_id",
+                    "date",
+                    "ticker",
+                    "type",
+                    "shares",
+                    "price",
+                    "currency",
+                    "commission",
+                ]
+            )
+        else:
+            self.transactions = get_all_transactions(self.active_portfolio_id)
         self.portfolio = Portfolio(self.transactions, refresh_prices=False)
         self._apply_portfolio_state()
         if refresh_ui:
+            self.build_app_header.refresh()
             self.build_kpi_cards.refresh()
             self.build_pie_chart.refresh()
             self.build_main_chart.refresh()
-            self.build_market_status.refresh()
+            self.build_app_header.refresh()
             self.build_ticker_selection_controls.refresh()
             self.build_ticker_details_chart.refresh()
             self.build_transactions_table.refresh()
@@ -156,7 +191,7 @@ class Dashboard:
     ### ---Widgets methods--- ###
 
     @ui.refreshable
-    def build_market_status(self):
+    def build_app_header(self):
         status = self.portfolio.market_status
         if status and status != self._last_market_notice:
             if self.portfolio.estimated_tickers:
@@ -194,11 +229,47 @@ class Dashboard:
             with ui.row().classes(
                 "w-full items-center justify-between gap-3 flex-wrap"
             ):
-                ui.label(f"Stan notowań: {state_label}").classes("text-sm")
-                ui.label(
-                    f"Ostatnia aktualizacja: {updated_label} · Waluta: {DEFAULT_CURRENCY} · "
-                    f"Źródło: {MARKET_DATA_PROVIDER}"
-                ).classes(f"text-xs {MUTED_TEXT_CLASSES}")
+                with ui.row().classes("items-center gap-4 flex-wrap"):
+                    ui.label("StockFlow").classes("text-xl font-bold")
+                    if self.active_portfolio_id is not None:
+                        ui.select(
+                            label="Portfel",
+                            value=self.active_portfolio_id,
+                            options={
+                                int(row["id"]): str(row["name"])
+                                for _, row in self.portfolios.iterrows()
+                            },
+                            on_change=lambda e: self._handle_portfolio_switch(e.value),
+                        ).classes("w-40")
+                        ui.button(
+                            "Nowy portfel",
+                            on_click=self._open_create_portfolio_dialog,
+                        ).props("outline")
+                        ui.button(
+                            "Zmień nazwę",
+                            on_click=self._open_rename_portfolio_dialog,
+                        ).props("outline")
+                        ui.button(
+                            "Usuń portfel",
+                            on_click=self._open_delete_portfolio_dialog,
+                            color="red",
+                        ).props("outline")
+                    ui.label(f"Stan notowań: {state_label}").classes("text-sm")
+                    if self.portfolio.estimated_tickers:
+                        estimated = ", ".join(sorted(self.portfolio.estimated_tickers))
+                        ui.label(f"Cena szacowana: {estimated}").classes(
+                            "text-sm text-amber-400"
+                        )
+                with ui.row().classes("items-center gap-4 flex-wrap"):
+                    ui.label(
+                        f"Ostatnia aktualizacja: {updated_label} · "
+                        f"Waluta: {DEFAULT_CURRENCY} · Źródło: {MARKET_DATA_PROVIDER}"
+                    ).classes(f"text-xs {MUTED_TEXT_CLASSES}")
+                    ui.button(
+                        "Odśwież",
+                        on_click=self._handle_refresh,
+                        color="blue-grey-9",
+                    ).classes("text-white")
 
     @ui.refreshable
     def build_kpi_cards(self):
@@ -216,7 +287,7 @@ class Dashboard:
             else f"{profit:.2f} PLN ({profit_percentage:.2f}%)"
         )
         with ui.element("div").classes(
-                "grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-4 mb-4 w-full"
+            "grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-4 mb-4 w-full"
         ):
             kpi_card(
                 "Wartość Portfela", self._format_money(self.latest["portfolio_value"])
@@ -295,7 +366,9 @@ class Dashboard:
         chart_column = "portfolio_value" if self.chart_mode == "all" else "profit"
         if df_filtered[chart_column].dropna().empty:
             with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
-                ui.label("Wycena niedostępna z powodu braku notowań rynku").classes(MUTED_TEXT_CLASSES)
+                ui.label("Wycena niedostępna z powodu braku notowań rynku").classes(
+                    MUTED_TEXT_CLASSES
+                )
             return
         fig = go.Figure()
         if self.chart_mode == "all":
@@ -386,12 +459,16 @@ class Dashboard:
             or self.selected_ticker not in self.portfolio.tickers
         ):
             with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
-                ui.label("Wybierz spółkę, aby zobaczyć szczegóły").classes(MUTED_TEXT_CLASSES)
+                ui.label("Wybierz spółkę, aby zobaczyć szczegóły").classes(
+                    MUTED_TEXT_CLASSES
+                )
             return
         df_ticker_details = self.portfolio.get_ticker_history_ohlc(self.selected_ticker)
         if df_ticker_details.empty:
             with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
-                ui.label("Ładowanie danych OHLC lub brak dostępnych notowań").classes(MUTED_TEXT_CLASSES)
+                ui.label("Ładowanie danych OHLC lub brak dostępnych notowań").classes(
+                    MUTED_TEXT_CLASSES
+                )
             return
         max_date = df_ticker_details.index.max()
         start_date = max_date - pd.Timedelta(days=self.details_days)
@@ -485,7 +562,9 @@ class Dashboard:
             operation_type=self.transaction_filter_type,
         )
         if df_filtered.empty:
-            ui.label("Brak transakcji spełniających wybrane filtry.").classes(MUTED_TEXT_CLASSES)
+            ui.label("Brak transakcji spełniających wybrane filtry.").classes(
+                MUTED_TEXT_CLASSES
+            )
             return
 
         values = pd.Series(
@@ -626,6 +705,9 @@ class Dashboard:
     def build_csv_upload_form(self):
         with card("w-full sm:w-96 max-w-full mt-4"):
             section_title("Wgraj Transakcje z CSV")
+            ui.label(f"Import do portfela: {self.active_portfolio_name}").classes(
+                f"text-sm {MUTED_TEXT_CLASSES}"
+            )
             ui.upload(on_upload=self._handle_csv_upload, auto_upload=True).classes(
                 "max-w-full"
             ).props("color=blue-grey-9 text-white")
@@ -633,6 +715,9 @@ class Dashboard:
     def build_export_form(self):
         with card("w-full sm:w-72 max-w-full mt-4"):
             section_title("Eksportuj transakcje")
+            ui.label(f"Eksport portfela: {self.active_portfolio_name}").classes(
+                f"text-sm {MUTED_TEXT_CLASSES}"
+            )
             with ui.row().classes("gap-2"):
                 ui.button(
                     "CSV",
@@ -676,13 +761,101 @@ class Dashboard:
                 on_change=lambda e: self._handle_chart_mode_selection(e.value),
             ).classes(SELECT_CLASSES)
 
-    def build_refresh_button(self):
-        with ui.row().classes("w-auto gap-4 mb-4"):
-            ui.button(
-                "Odśwież", on_click=self._handle_refresh, color="blue-grey-9"
-            ).classes("text-white")
-
     ### ---Helper methods--- ###
+
+    def _handle_portfolio_switch(self, portfolio_id):
+        if portfolio_id is None or int(portfolio_id) == self.active_portfolio_id:
+            return
+        self.active_portfolio_id = int(portfolio_id)
+        self.selected_ticker = None
+        self._update_state()
+        self._start_market_refresh()
+
+    def _open_create_portfolio_dialog(self):
+        with ui.dialog() as dialog, card("w-full sm:w-96 max-w-[calc(100vw-2rem)]"):
+            section_title("Nowy portfel")
+            name_input = ui.input(label="Nazwa portfela").classes("w-full")
+
+            def create():
+                try:
+                    portfolio_id = create_portfolio(name_input.value)
+                except Exception as ex:
+                    ui.notify(f"Nie utworzono portfela: {ex}", color="red")
+                    return
+                dialog.close()
+                self.active_portfolio_id = portfolio_id
+                self.selected_ticker = None
+                self._update_state()
+                self._start_market_refresh()
+                ui.notify("Portfel został utworzony.", color="green")
+
+            with ui.row().classes("justify-end gap-2"):
+                ui.button("Anuluj", on_click=dialog.close)
+                ui.button("Utwórz", on_click=create)
+        dialog.open()
+
+    def _open_rename_portfolio_dialog(self):
+        if self.active_portfolio_id is None:
+            return
+        with ui.dialog() as dialog, card("w-full sm:w-96 max-w-[calc(100vw-2rem)]"):
+            section_title("Zmień nazwę portfela")
+            name_input = ui.input(
+                label="Nazwa portfela", value=self.active_portfolio_name
+            ).classes("w-full")
+
+            def rename():
+                try:
+                    rename_portfolio(self.active_portfolio_id, name_input.value)
+                except Exception as ex:
+                    ui.notify(f"Nie zmieniono nazwy: {ex}", color="red")
+                    return
+                dialog.close()
+                self._update_state()
+                ui.notify("Nazwa portfela została zmieniona.", color="green")
+
+            with ui.row().classes("justify-end gap-2"):
+                ui.button("Anuluj", on_click=dialog.close)
+                ui.button("Zapisz", on_click=rename)
+        dialog.open()
+
+    def _open_delete_portfolio_dialog(self):
+        if self.active_portfolio_id is None:
+            return
+        portfolio_id = self.active_portfolio_id
+        name = self.active_portfolio_name
+        count = count_portfolio_transactions(portfolio_id)
+        with ui.dialog() as dialog, card("w-full sm:w-96 max-w-[calc(100vw-2rem)]"):
+            section_title(f'Usunąć portfel "{name}"?')
+            ui.label(f"Portfel zawiera {count} operacji. Usunięcie jest nieodwracalne.")
+            ui.label("Przed usunięciem zrób eksport historii tego portfela.").classes(
+                "text-amber-400"
+            )
+
+            def delete():
+                try:
+                    delete_portfolio(portfolio_id)
+                except Exception as ex:
+                    ui.notify(f"Nie usunięto portfela: {ex}", color="red")
+                    return
+                dialog.close()
+                remaining = list_portfolios()
+                if remaining.empty:
+                    ui.navigate.reload()
+                    return
+                self.active_portfolio_id = int(remaining.iloc[0]["id"])
+                self.selected_ticker = None
+                self._update_state()
+                self._start_market_refresh()
+                ui.notify("Portfel został usunięty.", color="green")
+
+            with ui.row().classes("justify-end gap-2 flex-wrap"):
+                ui.button("Anuluj", on_click=dialog.close)
+                ui.button(
+                    "Eksportuj historię",
+                    on_click=lambda: self._download_transaction_export("csv"),
+                ).props("outline")
+                ui.button("Usuń portfel", color="red", on_click=delete)
+        dialog.open()
 
     def _handle_transaction_filter_change(self, filter_name, value):
         if filter_name == "start":
@@ -713,7 +886,7 @@ class Dashboard:
         self.build_transactions_table.refresh()
         await asyncio.to_thread(self.portfolio.refresh_ticker_history_ohlc, ticker)
         self.build_ticker_details_chart.refresh()
-        self.build_market_status.refresh()
+        self.build_app_header.refresh()
 
     def _start_market_refresh(self):
         if self._market_refresh_task and not self._market_refresh_task.done():
@@ -739,7 +912,7 @@ class Dashboard:
             self.build_kpi_cards.refresh()
             self.build_pie_chart.refresh()
             self.build_main_chart.refresh()
-            self.build_market_status.refresh()
+            self.build_app_header.refresh()
             self.build_ticker_details_chart.refresh()
             self.build_best_worst_transactions.refresh()
         except Exception as ex:
@@ -750,17 +923,24 @@ class Dashboard:
             )
 
     def _download_transaction_export(self, file_format):
+        if self.active_portfolio_id is None:
+            ui.notify("Najpierw załóż portfel.", color="orange")
+            return
+        safe_name = "".join(
+            char if char.isalnum() or char in "-_" else "-"
+            for char in (self.active_portfolio_name or "portfel")
+        ).strip("-")
         try:
             if file_format == "csv":
                 ui.download(
-                    export_transactions_csv(),
-                    filename="stockflow_transactions.csv",
+                    export_transactions_csv(self.active_portfolio_id),
+                    filename=f"stockflow-{safe_name}.csv",
                     media_type="text/csv;charset=utf-8",
                 )
             elif file_format == "json":
                 ui.download(
-                    export_transactions_json(),
-                    filename="stockflow_transactions.json",
+                    export_transactions_json(self.active_portfolio_id),
+                    filename=f"stockflow-{safe_name}.json",
                     media_type="application/json;charset=utf-8",
                 )
             else:
@@ -785,6 +965,9 @@ class Dashboard:
                 type_input, ticker_input, shares_input, commission_input
             )
         )
+        if self.active_portfolio_id is None:
+            ui.notify("Najpierw załóż portfel.", color="orange")
+            return
         try:
             add_transactions(
                 date_input,
@@ -794,6 +977,7 @@ class Dashboard:
                 price_input,
                 currency_input,
                 commission_input,
+                portfolio_id=self.active_portfolio_id,
             )
         except Exception as ex:
             ui.notify(f"Nie dodano transakcji: {ex}", color="red", duration=10.0)
@@ -945,8 +1129,8 @@ class Dashboard:
             ui.notify(f"Nie usunięto transakcji: {ex}", color="red", duration=10.0)
 
     async def _handle_csv_upload(self, e):
-        import io
         import inspect
+        import io
 
         try:
             if hasattr(e, "file"):
@@ -991,7 +1175,7 @@ class Dashboard:
                     df[col] = default_val
             if "date" in df.columns:
                 df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-            add_transactions_df(df)
+            add_transactions_df(df, self.active_portfolio_id)
         except Exception as ex:
             ui.notify(
                 f"Błąd podczas wczytywania pliku: {ex}", color="red", duration=10.0
@@ -1014,6 +1198,27 @@ class Dashboard:
     def build(self):
         ui.add_head_html("<style>.q-field__native { justify-content: center; }</style>")
         ui.timer(0.1, self._start_market_refresh, once=True)
+        self.build_app_header()
+
+        if self.active_portfolio_id is None:
+            with card("w-full sm:w-96 max-w-full"):
+                section_title("Załóż pierwszy portfel")
+                ui.label(
+                    "Nie ma jeszcze żadnego portfela. Nadaj nazwę pierwszemu, "
+                    "na przykład IKE albo OKI."
+                ).classes(MUTED_TEXT_CLASSES)
+                name_input = ui.input(label="Nazwa portfela").classes("w-full")
+
+                def create_first():
+                    try:
+                        create_portfolio(name_input.value)
+                    except Exception as ex:
+                        ui.notify(f"Nie utworzono portfela: {ex}", color="red")
+                        return
+                    ui.navigate.reload()
+
+                ui.button("Utwórz portfel", on_click=create_first)
+            return
 
         with ui.tabs().classes("w-full") as tabs:
             tab_general = ui.tab("Ogólne")
@@ -1022,7 +1227,6 @@ class Dashboard:
 
         with ui.tab_panels(tabs, value=tab_general).classes("w-full bg-transparent"):
             with ui.tab_panel(tab_general):
-                self.build_market_status()
                 with ui.row().classes(
                     "w-full flex-col xl:flex-row xl:flex-nowrap gap-4 items-start"
                 ):
@@ -1030,16 +1234,24 @@ class Dashboard:
                         self.build_kpi_cards()
                     with ui.element("div").classes("w-full xl:w-96 shrink-0"):
                         self.build_pie_chart()
-                with ui.row().classes("w-full flex-col md:flex-row md:flex-nowrap gap-4"):
-                    with ui.column().classes("flex flex-row md:flex-col gap-2 flex-wrap"):
+                with ui.row().classes(
+                    "w-full flex-col md:flex-row md:flex-nowrap gap-4"
+                ):
+                    with ui.column().classes(
+                        "flex flex-row md:flex-col gap-2 flex-wrap"
+                    ):
                         self.build_main_chart_days_controls()
                         self.build_chart_mode_controls()
                     with ui.element("div").classes("w-full md:w-auto grow min-w-0"):
                         self.build_main_chart()
 
             with ui.tab_panel(tab_details):
-                with ui.row().classes("w-full flex-col md:flex-row md:flex-nowrap gap-4"):
-                    with ui.column().classes("flex flex-row md:flex-col gap-2 flex-wrap"):
+                with ui.row().classes(
+                    "w-full flex-col md:flex-row md:flex-nowrap gap-4"
+                ):
+                    with ui.column().classes(
+                        "flex flex-row md:flex-col gap-2 flex-wrap"
+                    ):
                         self.build_ticker_selection_controls()
                         self.build_details_chart_days_controls()
                     with ui.element("div").classes("w-full md:w-auto grow min-w-0"):
@@ -1052,11 +1264,8 @@ class Dashboard:
                     self.build_insert_transaction_form()
                     self.build_csv_upload_form()
                     self.build_export_form()
-                    self.build_refresh_button()
                 with card("w-full mt-4"):
-                    section_title(
-                        "Zarządzanie transakcjami", "text-lg font-bold mb-3"
-                    )
+                    section_title("Zarządzanie transakcjami", "text-lg font-bold mb-3")
                     self.build_transaction_filters()
                     self.build_transactions_table()
 

@@ -5,15 +5,9 @@ import tempfile
 import time
 from pathlib import Path
 
-from database import get_all_transactions
-from transaction_rules import (
-    DEPOSIT,
-    SECURITY_OPERATION_TYPES,
-    WITHDRAW,
-    cash_change,
-    share_change,
-    validate_no_oversell,
-)
+import pandas as pd
+import requests
+import yfinance as yf
 from constants import (
     DEFAULT_CURRENCY,
     MARKET_DOWNLOAD_RETRIES,
@@ -24,9 +18,15 @@ from constants import (
     YAHOO_CHART_URL,
     YAHOO_HEADERS,
 )
-import yfinance as yf
-import pandas as pd
-import requests
+from database import get_all_transactions, list_portfolios
+from transaction_rules import (
+    DEPOSIT,
+    SECURITY_OPERATION_TYPES,
+    WITHDRAW,
+    cash_change,
+    share_change,
+    validate_no_oversell,
+)
 
 BASE_DIR = Path(__file__).parent.parent
 MARKET_CACHE_FILE = BASE_DIR / "data" / "market_cache.json"
@@ -582,7 +582,10 @@ class Portfolio:
 
 
 if __name__ == "__main__":
-    df_transactions = get_all_transactions()
+    portfolios = list_portfolios()
+    if portfolios.empty:
+        raise SystemExit("Brak portfeli w bazie danych")
+    df_transactions = get_all_transactions(int(portfolios.iloc[0]["id"]))
     portfolio = Portfolio(df_transactions)
     print("--- HISTORIA PORTFELA ---")
     print(portfolio.get_portfolio_history().tail())
