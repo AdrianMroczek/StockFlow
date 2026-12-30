@@ -7,10 +7,14 @@ import duckdb
 import pandas as pd
 
 from constants import DEFAULT_CURRENCY
-from transaction_rules import REQUIRED_COLUMNS, prepare_transactions, validate_no_oversell
+from transaction_rules import (
+    REQUIRED_COLUMNS,
+    prepare_transactions,
+    validate_no_oversell,
+)
 
 BASE_DIR = Path(__file__).parent.parent
-DB_FILE = str(BASE_DIR / 'data' / 'stockflow.duckdb')
+DB_FILE = str(BASE_DIR / "data" / "stockflow.duckdb")
 TRANSACTION_COLUMNS = list(REQUIRED_COLUMNS)
 EXPORT_SCHEMA_VERSION = 1
 
@@ -53,16 +57,24 @@ def init_db():
             );""")
 
 
-def add_transactions(date, ticker, type_, shares, price, currency=DEFAULT_CURRENCY, commission=0.0):
-    add_transactions_df(pd.DataFrame([{
-        'date': date,
-        'ticker': ticker,
-        'type': type_,
-        'shares': shares,
-        'price': price,
-        'currency': currency,
-        'commission': commission,
-    }]))
+def add_transactions(
+    date, ticker, type_, shares, price, currency=DEFAULT_CURRENCY, commission=0.0
+):
+    add_transactions_df(
+        pd.DataFrame(
+            [
+                {
+                    "date": date,
+                    "ticker": ticker,
+                    "type": type_,
+                    "shares": shares,
+                    "price": price,
+                    "currency": currency,
+                    "commission": commission,
+                }
+            ]
+        )
+    )
 
 
 def add_transactions_df(df):
@@ -73,12 +85,14 @@ def add_transactions_df(df):
     init_db()
     with database_connection() as conn:
         try:
-            conn.execute('BEGIN TRANSACTION')
+            conn.execute("BEGIN TRANSACTION")
             existing = conn.execute(
                 f"SELECT {', '.join(TRANSACTION_COLUMNS)} FROM transactions"
             ).df()
-            validate_no_oversell(pd.concat([existing, new_transactions], ignore_index=True))
-            conn.register('new_transactions', new_transactions)
+            validate_no_oversell(
+                pd.concat([existing, new_transactions], ignore_index=True)
+            )
+            conn.register("new_transactions", new_transactions)
             conn.execute(
                 "INSERT INTO transactions "
                 "SELECT nextval('seq_transactions_id'), date, ticker, type, shares, price, currency, commission "
@@ -90,7 +104,7 @@ def add_transactions_df(df):
             raise
         finally:
             try:
-                conn.unregister('new_transactions')
+                conn.unregister("new_transactions")
             except Exception:
                 pass
 
@@ -104,29 +118,31 @@ def get_all_transactions():
 def _export_transactions_frame():
     transactions = get_all_transactions()[TRANSACTION_COLUMNS].copy()
     if not transactions.empty:
-        transactions['date'] = pd.to_datetime(transactions['date']).dt.strftime('%Y-%m-%d')
+        transactions["date"] = pd.to_datetime(transactions["date"]).dt.strftime(
+            "%Y-%m-%d"
+        )
     return transactions
 
 
 def export_transactions_json():
     payload = {
-        'schema_version': EXPORT_SCHEMA_VERSION,
-        'exported_at': datetime.now(UTC).isoformat(),
-        'transactions': _export_transactions_frame().to_dict(orient='records'),
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "exported_at": datetime.now(UTC).isoformat(),
+        "transactions": _export_transactions_frame().to_dict(orient="records"),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2, default=float)
 
 
 def export_transactions_csv():
     transactions = _export_transactions_frame()
-    transactions.insert(0, 'schema_version', EXPORT_SCHEMA_VERSION)
-    return transactions.to_csv(index=False, lineterminator='\n')
+    transactions.insert(0, "schema_version", EXPORT_SCHEMA_VERSION)
+    return transactions.to_csv(index=False, lineterminator="\n")
 
 
 def _serialize_transaction(transaction):
     payload = {column: transaction[column] for column in TRANSACTION_COLUMNS}
-    if not pd.isna(payload['date']):
-        payload['date'] = pd.Timestamp(payload['date']).strftime('%Y-%m-%d')
+    if not pd.isna(payload["date"]):
+        payload["date"] = pd.Timestamp(payload["date"]).strftime("%Y-%m-%d")
     return json.dumps(payload, ensure_ascii=False, default=float)
 
 
@@ -136,7 +152,7 @@ def _read_transaction(conn, transaction_id):
         [int(transaction_id)],
     ).df()
     if rows.empty:
-        raise ValueError(f'Nie znaleziono transakcji o id {transaction_id}')
+        raise ValueError(f"Nie znaleziono transakcji o id {transaction_id}")
     return rows.iloc[0]
 
 
@@ -155,22 +171,25 @@ def update_transaction(transaction_id, **values):
     init_db()
     with database_connection() as conn:
         try:
-            conn.execute('BEGIN TRANSACTION')
+            conn.execute("BEGIN TRANSACTION")
             old_transaction = _read_transaction(conn, transaction_id)
-            updated = {column: old_transaction[column] for column in TRANSACTION_COLUMNS}
+            updated = {
+                column: old_transaction[column] for column in TRANSACTION_COLUMNS
+            }
             updated.update(values)
             prepared = prepare_transactions(pd.DataFrame([updated])).iloc[0]
 
             all_transactions = _all_transaction_fields(conn)
-            all_transactions.loc[all_transactions['id'].eq(int(transaction_id)), TRANSACTION_COLUMNS] = [
-                prepared[column] for column in TRANSACTION_COLUMNS
-            ]
+            all_transactions.loc[
+                all_transactions["id"].eq(int(transaction_id)), TRANSACTION_COLUMNS
+            ] = [prepared[column] for column in TRANSACTION_COLUMNS]
             validate_no_oversell(all_transactions[TRANSACTION_COLUMNS])
 
-            assignments = ', '.join(f'{column} = ?' for column in TRANSACTION_COLUMNS)
+            assignments = ", ".join(f"{column} = ?" for column in TRANSACTION_COLUMNS)
             conn.execute(
                 f"UPDATE transactions SET {assignments} WHERE id = ?",
-                [prepared[column] for column in TRANSACTION_COLUMNS] + [int(transaction_id)],
+                [prepared[column] for column in TRANSACTION_COLUMNS]
+                + [int(transaction_id)],
             )
             conn.execute(
                 "INSERT INTO transaction_audit "
@@ -192,10 +211,10 @@ def delete_transaction(transaction_id):
     init_db()
     with database_connection() as conn:
         try:
-            conn.execute('BEGIN TRANSACTION')
+            conn.execute("BEGIN TRANSACTION")
             old_transaction = _read_transaction(conn, transaction_id)
             all_transactions = _all_transaction_fields(conn)
-            remaining = all_transactions[all_transactions['id'].ne(int(transaction_id))]
+            remaining = all_transactions[all_transactions["id"].ne(int(transaction_id))]
             validate_no_oversell(remaining[TRANSACTION_COLUMNS])
             conn.execute("DELETE FROM transactions WHERE id = ?", [int(transaction_id)])
             conn.execute(
@@ -222,7 +241,6 @@ def get_transaction_audit(transaction_id=None):
         return conn.execute(query, parameters).df()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     init_db()
     print("Baza danych została zainicjalizowana pomyślnie.")
-

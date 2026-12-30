@@ -3,7 +3,7 @@ from database import add_transactions_df
 from pathlib import Path
 
 BASE_DIR = Path(__file__).parent.parent
-IMPORT_FILE = str(BASE_DIR / 'data' / 'import.csv')
+IMPORT_FILE = str(BASE_DIR / "data" / "import.csv")
 
 df = pd.read_csv(IMPORT_FILE)
 

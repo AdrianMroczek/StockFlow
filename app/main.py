@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import contextmanager
 
 from nicegui import ui
 import pandas as pd
@@ -31,33 +32,62 @@ from transaction_rules import (
     SUPPORTED_OPERATION_TYPES,
 )
 
+CARD_CLASSES = "bg-slate-800 text-white"
+MUTED_TEXT_CLASSES = "text-gray-400"
+SELECT_CLASSES = "w-32 bg-slate-700 text-white"
+POSITIVE_CLASSES = "text-green-400"
+NEGATIVE_CLASSES = "text-red-400"
 
-def filter_transactions(transactions, start_date=None, end_date=None, ticker='', operation_type=None):
+
+@contextmanager
+def card(classes=""):
+    with ui.card().classes(f"{CARD_CLASSES} {classes}".strip()) as element:
+        yield element
+
+
+def kpi_card(label, value, value_classes="text-2xl font-bold"):
+    with card("w-64"):
+        ui.label(label).classes(f"text-sm {MUTED_TEXT_CLASSES}")
+        ui.label(value).classes(value_classes)
+
+
+def section_title(text, classes="text-lg font-bold mb-2"):
+    ui.label(text).classes(classes)
+
+
+def filter_transactions(
+    transactions, start_date=None, end_date=None, ticker="", operation_type=None
+):
     filtered = transactions.copy()
     if filtered.empty:
         return filtered
 
-    dates = pd.to_datetime(filtered['date'], errors='coerce')
+    dates = pd.to_datetime(filtered["date"], errors="coerce")
     if start_date:
         filtered = filtered[dates >= pd.Timestamp(start_date)]
         dates = dates.loc[filtered.index]
     if end_date:
         filtered = filtered[dates <= pd.Timestamp(end_date)]
-    ticker_query = (ticker or '').strip().upper()
+    ticker_query = (ticker or "").strip().upper()
     if ticker_query:
-        filtered = filtered[filtered['ticker'].astype(str).str.upper().str.contains(ticker_query, regex=False)]
-    if operation_type and operation_type != 'ALL':
-        filtered = filtered[filtered['type'].eq(operation_type)]
+        filtered = filtered[
+            filtered["ticker"]
+            .astype(str)
+            .str.upper()
+            .str.contains(ticker_query, regex=False)
+        ]
+    if operation_type and operation_type != "ALL":
+        filtered = filtered[filtered["type"].eq(operation_type)]
     return filtered
 
 
 def transaction_field_config(operation_type):
     is_security = operation_type in SECURITY_OPERATION_TYPES
     return {
-        'show_ticker': is_security or operation_type == DIVIDEND,
-        'show_shares': is_security,
-        'show_commission': is_security,
-        'price_label': 'Cena za jednostkę' if is_security else 'Kwota',
+        "show_ticker": is_security or operation_type == DIVIDEND,
+        "show_shares": is_security,
+        "show_commission": is_security,
+        "price_label": "Cena za jednostkę" if is_security else "Kwota",
     }
 
 
@@ -74,25 +104,30 @@ class Dashboard:
     def __init__(self):
         self._market_refresh_task = None
         self._last_market_notice = None
-        self.selected_days = DEFAULT_CHART_DAYS
-        self.chart_mode = 'all'
+        self.main_days = DEFAULT_CHART_DAYS
+        self.details_days = DEFAULT_CHART_DAYS
+        self.chart_mode = "all"
         self.transaction_filter_start = None
         self.transaction_filter_end = None
-        self.transaction_filter_ticker = ''
-        self.transaction_filter_type = 'ALL'
+        self.transaction_filter_ticker = ""
+        self.transaction_filter_type = "ALL"
         self._update_state(refresh_ui=False)
 
     def _apply_portfolio_state(self):
         self.df_history = self.portfolio.get_portfolio_history()
         self.composition = self.portfolio.get_current_composition()
-        self.latest = self.df_history.iloc[-1] if not self.df_history.empty else {
-            'portfolio_value': 0.0,
-            'invested_capital': 0.0,
-            'profit': 0.0,
-            'available_funds': 0.0
-        }
+        self.latest = (
+            self.df_history.iloc[-1]
+            if not self.df_history.empty
+            else {
+                "portfolio_value": 0.0,
+                "invested_capital": 0.0,
+                "profit": 0.0,
+                "available_funds": 0.0,
+            }
+        )
         if self.portfolio.tickers and (
-            not hasattr(self, 'selected_ticker')
+            not hasattr(self, "selected_ticker")
             or self.selected_ticker is None
             or self.selected_ticker not in self.portfolio.tickers
         ):
@@ -116,7 +151,7 @@ class Dashboard:
 
     @staticmethod
     def _format_money(value):
-        return 'Niedostępne' if pd.isna(value) else f'{float(value):.2f} PLN'
+        return "Niedostępne" if pd.isna(value) else f"{float(value):.2f} PLN"
 
     ### ---Widgets methods--- ###
 
@@ -125,14 +160,14 @@ class Dashboard:
         status = self.portfolio.market_status
         if status and status != self._last_market_notice:
             if self.portfolio.estimated_tickers:
-                details = ', '.join(sorted(self.portfolio.estimated_tickers))
-                notice = f'{status} Tickery: {details}.'
+                details = ", ".join(sorted(self.portfolio.estimated_tickers))
+                notice = f"{status} Tickery: {details}."
             else:
                 notice = status
             ui.notify(
                 notice,
-                type='warning',
-                close_button='Zamknij',
+                type="warning",
+                close_button="Zamknij",
                 timeout=MARKET_NOTICE_DURATION_SECONDS * 1000,
                 multi_line=True,
             )
@@ -142,219 +177,302 @@ class Dashboard:
 
         updated_at = self.portfolio.market_updated_at
         if updated_at is None:
-            updated_label = 'jeszcze nieaktualizowano'
+            updated_label = "jeszcze nieaktualizowano"
         else:
-            updated_label = pd.Timestamp(updated_at).tz_convert('UTC').strftime('%d.%m.%Y %H:%M UTC')
+            updated_label = (
+                pd.Timestamp(updated_at)
+                .tz_convert("UTC")
+                .strftime("%d.%m.%Y %H:%M UTC")
+            )
         if status:
             state_label = status
         elif updated_at is None:
-            state_label = 'Oczekiwanie na aktualizację'
+            state_label = "Oczekiwanie na aktualizację"
         else:
-            state_label = 'Dane aktualne'
-        with ui.card().classes('w-full bg-slate-800 text-white mb-4 py-3'):
-            with ui.row().classes('w-full items-center justify-between gap-3 flex-wrap'):
-                ui.label(f'Stan notowań: {state_label}').classes('text-sm')
+            state_label = "Dane aktualne"
+        with card("w-full mb-4 py-3"):
+            with ui.row().classes(
+                "w-full items-center justify-between gap-3 flex-wrap"
+            ):
+                ui.label(f"Stan notowań: {state_label}").classes("text-sm")
                 ui.label(
-                    f'Ostatnia aktualizacja: {updated_label} · Waluta: {DEFAULT_CURRENCY} · '
-                    f'Źródło: {MARKET_DATA_PROVIDER}'
-                ).classes('text-xs text-gray-400')
+                    f"Ostatnia aktualizacja: {updated_label} · Waluta: {DEFAULT_CURRENCY} · "
+                    f"Źródło: {MARKET_DATA_PROVIDER}"
+                ).classes(f"text-xs {MUTED_TEXT_CLASSES}")
 
     @ui.refreshable
     def build_kpi_cards(self):
-        with ui.row().classes('w-auto gap-4 mb-4'):
-            with ui.card().classes('w-64 bg-slate-800 text-white'):
-                ui.label('Wartość Portfela').classes('text-sm text-gray-400')
-                ui.label(self._format_money(self.latest['portfolio_value'])).classes('text-2xl font-bold')
-
-            with ui.card().classes('w-64 bg-slate-800 text-white'):
-                ui.label('Zainwestowany Kapitał').classes('text-sm text-gray-400')
-                ui.label(self._format_money(self.latest['invested_capital'])).classes('text-2xl font-bold')
-
-            with ui.card().classes('w-64 bg-slate-800 text-white'):
-                ui.label('Zysk / Strata').classes('text-sm text-gray-400')
-                profit = self.latest['profit']
-                invested = self.latest['invested_capital']
-                profit_percentage = (profit / invested * 100) if invested != 0 and not pd.isna(profit) else 0
-                profit_loss_color = 'text-red-400' if not pd.isna(profit) and profit < 0 else 'text-green-400'
-                profit_label = 'Niedostępne' if pd.isna(profit) else f'{profit:.2f} PLN ({profit_percentage:.2f}%)'
-                ui.label(profit_label).classes(f'text-2xl font-bold {profit_loss_color}')
-
-            with ui.card().classes('w-64 bg-slate-800 text-white'):
-                ui.label('Dostępne Środki').classes('text-sm text-gray-400')
-                ui.label(self._format_money(self.latest['available_funds'])).classes('text-2xl font-bold')
+        profit = self.latest["profit"]
+        invested = self.latest["invested_capital"]
+        profit_percentage = (
+            (profit / invested * 100) if invested != 0 and not pd.isna(profit) else 0
+        )
+        profit_loss_color = (
+            NEGATIVE_CLASSES if not pd.isna(profit) and profit < 0 else POSITIVE_CLASSES
+        )
+        profit_label = (
+            "Niedostępne"
+            if pd.isna(profit)
+            else f"{profit:.2f} PLN ({profit_percentage:.2f}%)"
+        )
+        with ui.row().classes("w-auto gap-4 mb-4"):
+            kpi_card(
+                "Wartość Portfela", self._format_money(self.latest["portfolio_value"])
+            )
+            kpi_card(
+                "Zainwestowany Kapitał",
+                self._format_money(self.latest["invested_capital"]),
+            )
+            kpi_card(
+                "Zysk / Strata",
+                profit_label,
+                f"text-2xl font-bold {profit_loss_color}",
+            )
+            kpi_card(
+                "Dostępne Środki", self._format_money(self.latest["available_funds"])
+            )
 
     @ui.refreshable
     def build_pie_chart(self):
-        if self.composition.empty or self.composition['value'].sum() == 0:
-            with ui.card().classes('w-96 h-96 bg-slate-800 text-white items-center justify-center'):
+        if self.composition.empty or self.composition["value"].sum() == 0:
+            with card("w-96 h-96 items-center justify-center"):
                 message = (
-                    'Brak notowań rynku - wycena jest niedostępna'
+                    "Brak notowań rynku - wycena jest niedostępna"
                     if self.portfolio.has_open_holdings
-                    else 'Brak aktywnych pozycji'
+                    else "Brak aktywnych pozycji"
                 )
-                ui.label(message).classes('text-gray-400')
+                ui.label(message).classes(MUTED_TEXT_CLASSES)
             return
         muted_colors = [
-            '#60a5fa', '#34d399', '#fbbf24', '#f87171', '#a78bfa',
-            '#f472b6', '#2dd4bf', '#818cf8', '#e879f9', '#fb923c',
-            '#4ade80', '#94a3b8', '#a3e635', '#38bdf8', '#fb7185',
-            '#c084fc', '#5eead4', '#fca5a5', '#d8b4fe', '#fde047',
-            '#64748b', '#71717a'
+            "#60a5fa",
+            "#34d399",
+            "#fbbf24",
+            "#f87171",
+            "#a78bfa",
+            "#f472b6",
+            "#2dd4bf",
+            "#818cf8",
+            "#e879f9",
+            "#fb923c",
+            "#4ade80",
+            "#94a3b8",
+            "#a3e635",
+            "#38bdf8",
+            "#fb7185",
+            "#c084fc",
+            "#5eead4",
+            "#fca5a5",
+            "#d8b4fe",
+            "#fde047",
+            "#64748b",
+            "#71717a",
         ]
-        fig_pie = go.Figure(data=[go.Pie(
-            labels=self.composition['ticker'],
-            values=self.composition['value'],
-            marker=dict(colors=muted_colors, line=dict(color='#1e293b', width=2))
-        )])
-        fig_pie.update_layout(margin=dict(t=0, b=0, l=0, r=0), template='plotly_dark')
-        ui.plotly(fig_pie).classes('w-auto h-96')
+        fig_pie = go.Figure(
+            data=[
+                go.Pie(
+                    labels=self.composition["ticker"],
+                    values=self.composition["value"],
+                    marker=dict(
+                        colors=muted_colors, line=dict(color="#1e293b", width=2)
+                    ),
+                )
+            ]
+        )
+        fig_pie.update_layout(margin=dict(t=0, b=0, l=0, r=0), template="plotly_dark")
+        ui.plotly(fig_pie).classes("w-auto h-96")
 
     @ui.refreshable
     def build_main_chart(self):
         if self.df_history.empty:
-            with ui.card().classes('w-full h-96 bg-slate-800 text-white items-center justify-center'):
-                ui.label('Brak historii portfela').classes('text-gray-400')
+            with card("w-full h-96 items-center justify-center"):
+                ui.label("Brak historii portfela").classes(MUTED_TEXT_CLASSES)
             return
-        max_date = self.df_history['date'].max()
-        start_date = max_date - pd.Timedelta(days=self.selected_days)
-        df_filtered = self.df_history[self.df_history['date'] >= start_date].copy()
-        chart_column = 'portfolio_value' if self.chart_mode == 'all' else 'profit'
+        max_date = self.df_history["date"].max()
+        start_date = max_date - pd.Timedelta(days=self.main_days)
+        df_filtered = self.df_history[self.df_history["date"] >= start_date].copy()
+        chart_column = "portfolio_value" if self.chart_mode == "all" else "profit"
         if df_filtered[chart_column].dropna().empty:
-            with ui.card().classes('w-full h-96 bg-slate-800 text-white items-center justify-center'):
-                ui.label('Wycena niedostępna z powodu braku notowań rynku').classes('text-gray-400')
+            with card("w-full h-96 items-center justify-center"):
+                ui.label("Wycena niedostępna z powodu braku notowań rynku").classes(MUTED_TEXT_CLASSES)
             return
         fig = go.Figure()
-        if self.chart_mode == 'all':
-            min_yaxis = (df_filtered['portfolio_value'].min() * 0.4) if df_filtered['portfolio_value'].min() >= 0 else (
-                        df_filtered['portfolio_value'].min() * 1.15)
-            max_yaxis = (df_filtered['portfolio_value'].max() * 1.2) if df_filtered['portfolio_value'].max() >= \
-                                                                        df_filtered['invested_capital'].max() else (
-                        df_filtered['invested_capital'].max() * 1.15)
-            fig.add_trace(go.Bar(
-                x=df_filtered['date'],
-                y=df_filtered['portfolio_value'],
-                hovertemplate='%{y:.2f} PLN',
-                name='Wartość',
-                marker_color=['green' if p >= 0 else 'red' for p in df_filtered['profit']]
-            ))
-            fig.add_trace(go.Scatter(
-                x=df_filtered['date'],
-                y=df_filtered['invested_capital'],
-                hovertemplate='%{y:.2f} PLN',
-                mode='lines',
-                name='Kapitał',
-                marker_color='lightgray'
-            ))
+        if self.chart_mode == "all":
+            min_yaxis = (
+                (df_filtered["portfolio_value"].min() * 0.4)
+                if df_filtered["portfolio_value"].min() >= 0
+                else (df_filtered["portfolio_value"].min() * 1.15)
+            )
+            max_yaxis = (
+                (df_filtered["portfolio_value"].max() * 1.2)
+                if df_filtered["portfolio_value"].max()
+                >= df_filtered["invested_capital"].max()
+                else (df_filtered["invested_capital"].max() * 1.15)
+            )
+            fig.add_trace(
+                go.Bar(
+                    x=df_filtered["date"],
+                    y=df_filtered["portfolio_value"],
+                    hovertemplate="%{y:.2f} PLN",
+                    name="Wartość",
+                    marker_color=[
+                        "green" if p >= 0 else "red" for p in df_filtered["profit"]
+                    ],
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df_filtered["date"],
+                    y=df_filtered["invested_capital"],
+                    hovertemplate="%{y:.2f} PLN",
+                    mode="lines",
+                    name="Kapitał",
+                    marker_color="lightgray",
+                )
+            )
             fig.update_yaxes(range=[min_yaxis, max_yaxis], tickformat=".2f")
-            fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), barmode='stack', template='plotly_dark')
-        elif self.chart_mode == 'profit':
-            min_yaxis = 0 if df_filtered['profit'].min() >= 0 else (df_filtered['profit'].min() * 1.15)
-            max_yaxis = (df_filtered['profit'].max() * 1.2)
-            fig.add_trace(go.Bar(
-                x=df_filtered['date'],
-                y=df_filtered['profit'],
-                hovertemplate='%{y:.2f} PLN',
-                name='Zysk / Strata',
-                marker_color=['green' if p >= 0 else 'red' for p in df_filtered['profit']]
-            ))
-            fig.add_trace(go.Scatter(
-                x=df_filtered['date'],
-                y=df_filtered['profit'],
-                hovertemplate='%{y:.2f} PLN',
-                mode='lines',
-                name='Zysk / Strata',
-                marker_color='lightgray'
-            ))
+            fig.update_layout(
+                margin=dict(t=10, b=10, l=5, r=5),
+                barmode="stack",
+                template="plotly_dark",
+            )
+        elif self.chart_mode == "profit":
+            min_yaxis = (
+                0
+                if df_filtered["profit"].min() >= 0
+                else (df_filtered["profit"].min() * 1.15)
+            )
+            max_yaxis = df_filtered["profit"].max() * 1.2
+            fig.add_trace(
+                go.Bar(
+                    x=df_filtered["date"],
+                    y=df_filtered["profit"],
+                    hovertemplate="%{y:.2f} PLN",
+                    name="Zysk / Strata",
+                    marker_color=[
+                        "green" if p >= 0 else "red" for p in df_filtered["profit"]
+                    ],
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df_filtered["date"],
+                    y=df_filtered["profit"],
+                    hovertemplate="%{y:.2f} PLN",
+                    mode="lines",
+                    name="Zysk / Strata",
+                    marker_color="lightgray",
+                )
+            )
             fig.update_yaxes(range=[min_yaxis, max_yaxis], tickformat=".2f")
-            fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template='plotly_dark')
-        ui.plotly(fig).classes('w-full h-96')
+            fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template="plotly_dark")
+        ui.plotly(fig).classes("w-full h-96")
 
     @ui.refreshable
     def build_ticker_selection_controls(self):
-        with ui.row().classes('w-auto gap-4 mb-4'):
+        with ui.row().classes("w-auto gap-4 mb-4"):
             options = self.portfolio.tickers if self.portfolio.tickers else []
-            ui.select(value=self.selected_ticker, options=options,
-                      on_change=lambda e: self._handle_ticker_selection(e.value)).classes(
-                'w-32 bg-slate-700 text-white')
+            ui.select(
+                value=self.selected_ticker,
+                options=options,
+                on_change=lambda e: self._handle_ticker_selection(e.value),
+            ).classes(SELECT_CLASSES)
 
     @ui.refreshable
     def build_ticker_details_chart(self):
-        if self.selected_ticker is None or self.selected_ticker not in self.portfolio.tickers:
-            with ui.card().classes('w-full h-96 bg-slate-800 text-white items-center justify-center'):
-                ui.label('Wybierz spółkę, aby zobaczyć szczegóły').classes('text-gray-400')
+        if (
+            self.selected_ticker is None
+            or self.selected_ticker not in self.portfolio.tickers
+        ):
+            with card("w-full h-96 items-center justify-center"):
+                ui.label("Wybierz spółkę, aby zobaczyć szczegóły").classes(MUTED_TEXT_CLASSES)
             return
         df_ticker_details = self.portfolio.get_ticker_history_ohlc(self.selected_ticker)
         if df_ticker_details.empty:
-            with ui.card().classes('w-full h-96 bg-slate-800 text-white items-center justify-center'):
-                ui.label('Ładowanie danych OHLC lub brak dostępnych notowań').classes('text-gray-400')
+            with card("w-full h-96 items-center justify-center"):
+                ui.label("Ładowanie danych OHLC lub brak dostępnych notowań").classes(MUTED_TEXT_CLASSES)
             return
         max_date = df_ticker_details.index.max()
-        start_date = max_date - pd.Timedelta(days=self.selected_days)
+        start_date = max_date - pd.Timedelta(days=self.details_days)
         sma_values = {
-            f'SMA{window}': df_ticker_details['Close'].rolling(window=window).mean()
+            f"SMA{window}": df_ticker_details["Close"].rolling(window=window).mean()
             for window in SMA_WINDOWS
         }
         df_ticker_details = df_ticker_details.assign(**sma_values)
         df_filtered = df_ticker_details[df_ticker_details.index >= start_date].copy()
         fig = go.Figure()
-        fig.add_trace(go.Candlestick(
-            x=df_filtered.index,
-            open=df_filtered['Open'],
-            high=df_filtered['High'],
-            low=df_filtered['Low'],
-            close=df_filtered['Close'],
-            name=self.selected_ticker
-        ))
-        for window, color in zip(SMA_WINDOWS, SMA_COLORS):
-            fig.add_trace(go.Scatter(
+        fig.add_trace(
+            go.Candlestick(
                 x=df_filtered.index,
-                y=df_filtered[f'SMA{window}'],
-                mode='lines',
-                name=f'SMA {window}',
-                line=dict(width=2, color=color)
-            ))
-        fig.add_trace(go.Scatter(
-            x=df_filtered.index,
-            y=df_filtered['Close'],
-            mode='lines',
-            name='Close Price',
-            line=dict(width=2, color='green')
-        ))
-        fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template='plotly_dark')
-        ui.plotly(fig).classes('w-full h-96')
+                open=df_filtered["Open"],
+                high=df_filtered["High"],
+                low=df_filtered["Low"],
+                close=df_filtered["Close"],
+                name=self.selected_ticker,
+            )
+        )
+        for window, color in zip(SMA_WINDOWS, SMA_COLORS):
+            fig.add_trace(
+                go.Scatter(
+                    x=df_filtered.index,
+                    y=df_filtered[f"SMA{window}"],
+                    mode="lines",
+                    name=f"SMA {window}",
+                    line=dict(width=2, color=color),
+                )
+            )
+        fig.add_trace(
+            go.Scatter(
+                x=df_filtered.index,
+                y=df_filtered["Close"],
+                mode="lines",
+                name="Close Price",
+                line=dict(width=2, color="green"),
+            )
+        )
+        fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template="plotly_dark")
+        ui.plotly(fig).classes("w-full h-96")
 
     def build_transaction_filters(self):
-        type_options = {'ALL': 'Wszystkie typy'} | {
-            operation_type: operation_type for operation_type in sorted(SUPPORTED_OPERATION_TYPES)
+        type_options = {"ALL": "Wszystkie typy"} | {
+            operation_type: operation_type
+            for operation_type in sorted(SUPPORTED_OPERATION_TYPES)
         }
-        with ui.row().classes('w-full gap-3 items-end flex-wrap mb-3'):
+        with ui.row().classes("w-full gap-3 items-end flex-wrap mb-3"):
             ui.input(
-                label='Data od',
+                label="Data od",
                 value=self.transaction_filter_start,
-                on_change=lambda e: self._handle_transaction_filter_change('start', e.value),
-            ).props('type=date').classes('min-w-48')
+                on_change=lambda e: self._handle_transaction_filter_change(
+                    "start", e.value
+                ),
+            ).props("type=date").classes("min-w-48")
             ui.input(
-                label='Data do',
+                label="Data do",
                 value=self.transaction_filter_end,
-                on_change=lambda e: self._handle_transaction_filter_change('end', e.value),
-            ).props('type=date').classes('min-w-48')
+                on_change=lambda e: self._handle_transaction_filter_change(
+                    "end", e.value
+                ),
+            ).props("type=date").classes("min-w-48")
             ui.input(
-                label='Ticker',
+                label="Ticker",
                 value=self.transaction_filter_ticker,
-                placeholder='np. PKO',
-                on_change=lambda e: self._handle_transaction_filter_change('ticker', e.value),
-            ).classes('min-w-48')
+                placeholder="np. PKO",
+                on_change=lambda e: self._handle_transaction_filter_change(
+                    "ticker", e.value
+                ),
+            ).classes("min-w-48")
             ui.select(
-                label='Typ transakcji',
+                label="Typ transakcji",
                 value=self.transaction_filter_type,
                 options=type_options,
-                on_change=lambda e: self._handle_transaction_filter_change('type', e.value),
-            ).classes('min-w-48')
+                on_change=lambda e: self._handle_transaction_filter_change(
+                    "type", e.value
+                ),
+            ).classes("min-w-48")
 
     @ui.refreshable
     def build_transactions_table(self):
         if self.transactions.empty:
-            ui.label('Brak transakcji.').classes('text-gray-400')
+            ui.label("Brak transakcji.").classes(MUTED_TEXT_CLASSES)
             return
 
         df_filtered = filter_transactions(
@@ -365,165 +483,222 @@ class Dashboard:
             operation_type=self.transaction_filter_type,
         )
         if df_filtered.empty:
-            ui.label('Brak transakcji spełniających wybrane filtry.').classes('text-gray-400')
+            ui.label("Brak transakcji spełniających wybrane filtry.").classes(MUTED_TEXT_CLASSES)
             return
 
-        values = pd.Series(df_filtered['price'].to_numpy(dtype=float), index=df_filtered.index)
-        security_operations = df_filtered['type'].isin(SECURITY_OPERATION_TYPES)
-        values.loc[security_operations] = (
-            df_filtered.loc[security_operations, 'shares'].astype(float)
-            * df_filtered.loc[security_operations, 'price'].astype(float)
+        values = pd.Series(
+            df_filtered["price"].to_numpy(dtype=float), index=df_filtered.index
         )
-        df_filtered = df_filtered.assign(value=values, date=df_filtered['date'].astype(str))
-        rows = df_filtered.fillna(0).to_dict(orient='records')
+        security_operations = df_filtered["type"].isin(SECURITY_OPERATION_TYPES)
+        values.loc[security_operations] = df_filtered.loc[
+            security_operations, "shares"
+        ].astype(float) * df_filtered.loc[security_operations, "price"].astype(float)
+        df_filtered = df_filtered.assign(
+            value=values, date=df_filtered["date"].astype(str)
+        )
+        rows = df_filtered.fillna(0).to_dict(orient="records")
         columns = [
-            {'name': 'date', 'label': 'Data', 'field': 'date'},
-            {'name': 'type', 'label': 'Typ', 'field': 'type'},
-            {'name': 'ticker', 'label': 'Ticker', 'field': 'ticker'},
-            {'name': 'shares', 'label': 'Ilość', 'field': 'shares'},
-            {'name': 'price', 'label': 'Cena', 'field': 'price'},
-            {'name': 'commission', 'label': 'Prowizja', 'field': 'commission'},
-            {'name': 'value', 'label': 'Wartość', 'field': 'value'},
+            {"name": "date", "label": "Data", "field": "date"},
+            {"name": "type", "label": "Typ", "field": "type"},
+            {"name": "ticker", "label": "Ticker", "field": "ticker"},
+            {"name": "shares", "label": "Ilość", "field": "shares"},
+            {"name": "price", "label": "Cena", "field": "price"},
+            {"name": "commission", "label": "Prowizja", "field": "commission"},
+            {"name": "value", "label": "Wartość", "field": "value"},
         ]
-        table = ui.table(
-            columns=columns,
-            rows=rows,
-            row_key='id',
-            selection='single',
-            pagination={'rowsPerPage': 0},
-        ).props('dense virtual-scroll hide-pagination').style('height: 220px').classes(
-            'w-full bg-slate-800 text-white'
+        table = (
+            ui.table(
+                columns=columns,
+                rows=rows,
+                row_key="id",
+                selection="single",
+                pagination={"rowsPerPage": 0},
+            )
+            .props("dense virtual-scroll hide-pagination")
+            .style("height: 220px")
+            .classes(f"w-full {CARD_CLASSES}")
         )
-        with ui.row().classes('w-full justify-end gap-2 mt-2'):
-            ui.button('Edytuj', on_click=lambda: self._open_edit_transaction_dialog(table)).props('outline')
-            ui.button('Usuń', on_click=lambda: self._open_delete_transaction_dialog(table), color='red').props('outline')
+        with ui.row().classes("w-full justify-end gap-2 mt-2"):
+            ui.button(
+                "Edytuj", on_click=lambda: self._open_edit_transaction_dialog(table)
+            ).props("outline")
+            ui.button(
+                "Usuń",
+                on_click=lambda: self._open_delete_transaction_dialog(table),
+                color="red",
+            ).props("outline")
 
     @ui.refreshable
     def build_best_worst_transactions(self):
         ranking = self.portfolio.get_trades_profit_loss_ranking()
         if ranking.empty:
-            ui.label('Brak zamkniętych transakcji.').classes('text-gray-400')
+            ui.label("Brak zamkniętych transakcji.").classes(MUTED_TEXT_CLASSES)
             return
-        ranking = ranking.assign(profit_loss=ranking['profit_loss'].round(2)).rename(
-            columns={'ticker': 'Ticker', 'profit_loss': 'Zysk / Strata'}
+        ranking = ranking.assign(profit_loss=ranking["profit_loss"].round(2)).rename(
+            columns={"ticker": "Ticker", "profit_loss": "Zysk / Strata"}
         )
         best_three = ranking.head(3)
         worst_three = ranking.tail(3)
-        with ui.row().classes('w-full gap-4'):
-            with ui.card().classes('w-64 bg-slate-800 text-white'):
-                ui.label('Największy zysk z tickera').classes('text-lg font-bold mb-2')
-                ui.table.from_pandas(best_three).classes('w-full bg-slate-800 text-green')
-            with ui.card().classes('w-64 bg-slate-800 text-white'):
-                ui.label('Największa strata z tickera').classes('text-lg font-bold mb-2')
-                ui.table.from_pandas(worst_three).classes('w-full bg-slate-800 text-red')
+        with ui.row().classes("w-full gap-4"):
+            with card("w-64"):
+                section_title("Największy zysk z tickera")
+                ui.table.from_pandas(best_three).classes(
+                    "w-full bg-slate-800 text-green"
+                )
+            with card("w-64"):
+                section_title("Największa strata z tickera")
+                ui.table.from_pandas(worst_three).classes(
+                    "w-full bg-slate-800 text-red"
+                )
 
     def build_insert_transaction_form(self):
-        with ui.card().classes('w-auto bg-slate-800 text-white'):
-            ui.label('Dodaj Transakcję').classes('text-lg font-bold mb-2')
-            with ui.row().classes('w-auto gap-4 items-start'):
-                with ui.column().classes('gap-4'):
-                    date_input = ui.date().props('outlined color=blue-grey-9').classes('bg-slate-800')
-                with ui.column().classes('gap-4'):
-                    type_input = ui.select(
-                        label='Typ',
-                        value=BUY,
-                        options=sorted(SUPPORTED_OPERATION_TYPES),
-                    ).props('outlined').classes('bg-slate-800')
-                    ticker_container = ui.column().classes('gap-4')
+        with card("w-auto"):
+            section_title("Dodaj Transakcję")
+            with ui.row().classes("w-auto gap-4 items-start"):
+                with ui.column().classes("gap-4"):
+                    date_input = (
+                        ui.date()
+                        .props("outlined color=blue-grey-9")
+                        .classes("bg-slate-800")
+                    )
+                with ui.column().classes("gap-4"):
+                    type_input = (
+                        ui.select(
+                            label="Typ",
+                            value=BUY,
+                            options=sorted(SUPPORTED_OPERATION_TYPES),
+                        )
+                        .props("outlined")
+                        .classes("bg-slate-800")
+                    )
+                    ticker_container = ui.column().classes("gap-4")
                     with ticker_container:
-                        ticker_input = ui.input(label='Ticker').props('outlined').classes('bg-slate-800')
-                    shares_container = ui.column().classes('gap-4')
+                        ticker_input = (
+                            ui.input(label="Ticker")
+                            .props("outlined")
+                            .classes("bg-slate-800")
+                        )
+                    shares_container = ui.column().classes("gap-4")
                     with shares_container:
-                        shares_input = ui.number(label='Ilość', precision=2).props('outlined').classes('bg-slate-800')
-                with ui.column().classes('gap-4'):
-                    currency_input = ui.input(label='Waluta', value=DEFAULT_CURRENCY).props('outlined')
-                    price_input = ui.number(label='Cena za jednostkę', precision=2).props('outlined')
-                    commission_container = ui.column().classes('gap-4')
+                        shares_input = (
+                            ui.number(label="Ilość", precision=2)
+                            .props("outlined")
+                            .classes("bg-slate-800")
+                        )
+                with ui.column().classes("gap-4"):
+                    currency_input = ui.input(
+                        label="Waluta", value=DEFAULT_CURRENCY
+                    ).props("outlined")
+                    price_input = ui.number(
+                        label="Cena za jednostkę", precision=2
+                    ).props("outlined")
+                    commission_container = ui.column().classes("gap-4")
                     with commission_container:
-                        commission_input = ui.number(label='Prowizja', precision=2).props('outlined')
-                    ui.button('Dodaj', on_click=lambda: self._handle_insert_transaction(
-                        date_input.value,
-                        ticker_input.value,
-                        type_input.value,
-                        shares_input.value,
-                        price_input.value,
-                        currency_input.value,
-                        commission_input.value,
-                    ), color='blue-grey-9').classes('text-white')
+                        commission_input = ui.number(
+                            label="Prowizja", precision=2
+                        ).props("outlined")
+                    ui.button(
+                        "Dodaj",
+                        on_click=lambda: self._handle_insert_transaction(
+                            date_input.value,
+                            ticker_input.value,
+                            type_input.value,
+                            shares_input.value,
+                            price_input.value,
+                            currency_input.value,
+                            commission_input.value,
+                        ),
+                        color="blue-grey-9",
+                    ).classes("text-white")
 
             def update_field_visibility():
                 config = transaction_field_config(type_input.value)
-                ticker_container.set_visibility(config['show_ticker'])
-                shares_container.set_visibility(config['show_shares'])
-                commission_container.set_visibility(config['show_commission'])
-                price_input.label = config['price_label']
+                ticker_container.set_visibility(config["show_ticker"])
+                shares_container.set_visibility(config["show_shares"])
+                commission_container.set_visibility(config["show_commission"])
+                price_input.label = config["price_label"]
 
             type_input.on_value_change(update_field_visibility)
             update_field_visibility()
 
     def build_csv_upload_form(self):
-        with ui.card().classes('w-96 bg-slate-800 text-white mt-4'):
-            ui.label('Wgraj Transakcje z CSV').classes('text-lg font-bold mb-2')
-            ui.upload(on_upload=self._handle_csv_upload, auto_upload=True).classes('max-w-full').props(
-                'color=blue-grey-9 text-white')
+        with card("w-96 mt-4"):
+            section_title("Wgraj Transakcje z CSV")
+            ui.upload(on_upload=self._handle_csv_upload, auto_upload=True).classes(
+                "max-w-full"
+            ).props("color=blue-grey-9 text-white")
 
     def build_export_form(self):
-        with ui.card().classes('w-72 bg-slate-800 text-white mt-4'):
-            ui.label('Eksportuj transakcje').classes('text-lg font-bold mb-2')
-            with ui.row().classes('gap-2'):
+        with card("w-72 mt-4"):
+            section_title("Eksportuj transakcje")
+            with ui.row().classes("gap-2"):
                 ui.button(
-                    'CSV',
-                    on_click=lambda: self._download_transaction_export('csv'),
-                    color='blue-grey-9',
+                    "CSV",
+                    on_click=lambda: self._download_transaction_export("csv"),
+                    color="blue-grey-9",
                 )
                 ui.button(
-                    'JSON',
-                    on_click=lambda: self._download_transaction_export('json'),
-                    color='blue-grey-9',
+                    "JSON",
+                    on_click=lambda: self._download_transaction_export("json"),
+                    color="blue-grey-9",
                 )
 
     def build_main_chart_days_controls(self):
-        with ui.row().classes('w-auto gap-4 mb-4'):
-            ui.select(value=self.selected_days, options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 9999: 'All'},
-                      on_change=lambda e: self._handle_main_chart_days_selection(e.value)).classes(
-                'w-32 bg-slate-700 text-white')
+        with ui.row().classes("w-auto gap-4 mb-4"):
+            ui.select(
+                value=self.main_days,
+                options={30: "30d", 90: "90d", 180: "180d", 365: "1y", 9999: "All"},
+                on_change=lambda e: self._handle_main_chart_days_selection(e.value),
+            ).classes(SELECT_CLASSES)
 
     def build_details_chart_days_controls(self):
-        with ui.row().classes('w-auto gap-4 mb-4'):
-            ui.select(value=self.selected_days,
-                      options={30: '30d', 90: '90d', 180: '180d', 365: '1y', 1095: '3y', 1826: '5y'},
-                      on_change=lambda e: self._handle_details_chart_days_selection(e.value)).classes(
-                'w-32 bg-slate-700 text-white')
+        with ui.row().classes("w-auto gap-4 mb-4"):
+            ui.select(
+                value=self.details_days,
+                options={
+                    30: "30d",
+                    90: "90d",
+                    180: "180d",
+                    365: "1y",
+                    1095: "3y",
+                    1826: "5y",
+                },
+                on_change=lambda e: self._handle_details_chart_days_selection(e.value),
+            ).classes(SELECT_CLASSES)
 
     def build_chart_mode_controls(self):
-        with ui.row().classes('w-auto gap-4 mb-4'):
-            ui.select(value=self.chart_mode, options={'all': 'Całość', 'profit': 'Zysk / Strata'},
-                      on_change=lambda e: self._handle_chart_mode_selection(e.value)).classes(
-                'w-32 bg-slate-700 text-white')
+        with ui.row().classes("w-auto gap-4 mb-4"):
+            ui.select(
+                value=self.chart_mode,
+                options={"all": "Całość", "profit": "Zysk / Strata"},
+                on_change=lambda e: self._handle_chart_mode_selection(e.value),
+            ).classes(SELECT_CLASSES)
 
     def build_refresh_button(self):
-        with ui.row().classes('w-auto gap-4 mb-4'):
-            ui.button('Odśwież', on_click=self._handle_refresh, color='blue-grey-9').classes('text-white')
+        with ui.row().classes("w-auto gap-4 mb-4"):
+            ui.button(
+                "Odśwież", on_click=self._handle_refresh, color="blue-grey-9"
+            ).classes("text-white")
 
     ### ---Helper methods--- ###
 
     def _handle_transaction_filter_change(self, filter_name, value):
-        if filter_name == 'start':
+        if filter_name == "start":
             self.transaction_filter_start = value
-        elif filter_name == 'end':
+        elif filter_name == "end":
             self.transaction_filter_end = value
-        elif filter_name == 'ticker':
-            self.transaction_filter_ticker = value or ''
-        elif filter_name == 'type':
-            self.transaction_filter_type = value or 'ALL'
+        elif filter_name == "ticker":
+            self.transaction_filter_ticker = value or ""
+        elif filter_name == "type":
+            self.transaction_filter_type = value or "ALL"
         self.build_transactions_table.refresh()
 
     def _handle_main_chart_days_selection(self, days):
-        self.selected_days = days
+        self.main_days = days
         self.build_main_chart.refresh()
 
     def _handle_details_chart_days_selection(self, days):
-        self.selected_days = days
+        self.details_days = days
         self.build_ticker_details_chart.refresh()
 
     def _handle_chart_mode_selection(self, mode):
@@ -566,58 +741,81 @@ class Dashboard:
             self.build_ticker_details_chart.refresh()
             self.build_best_worst_transactions.refresh()
         except Exception as ex:
-            ui.notify(f'Nie udało się odświeżyć danych rynku: {ex}', color='red', duration=10.0)
+            ui.notify(
+                f"Nie udało się odświeżyć danych rynku: {ex}",
+                color="red",
+                duration=10.0,
+            )
 
     def _download_transaction_export(self, file_format):
         try:
-            if file_format == 'csv':
+            if file_format == "csv":
                 ui.download(
                     export_transactions_csv(),
-                    filename='stockflow_transactions.csv',
-                    media_type='text/csv;charset=utf-8',
+                    filename="stockflow_transactions.csv",
+                    media_type="text/csv;charset=utf-8",
                 )
-            elif file_format == 'json':
+            elif file_format == "json":
                 ui.download(
                     export_transactions_json(),
-                    filename='stockflow_transactions.json',
-                    media_type='application/json;charset=utf-8',
+                    filename="stockflow_transactions.json",
+                    media_type="application/json;charset=utf-8",
                 )
             else:
-                raise ValueError(f'Nieobsługiwany format eksportu: {file_format}')
+                raise ValueError(f"Nieobsługiwany format eksportu: {file_format}")
         except Exception as ex:
-            ui.notify(f'Nie udało się wyeksportować danych: {ex}', color='red', duration=10.0)
+            ui.notify(
+                f"Nie udało się wyeksportować danych: {ex}", color="red", duration=10.0
+            )
 
-    def _handle_insert_transaction(self, date_input, ticker_input, type_input, shares_input, price_input,
-                                   currency_input, commission_input):
-        ticker_input, shares_input, commission_input = normalize_transaction_form_values(
-            type_input, ticker_input, shares_input, commission_input
+    def _handle_insert_transaction(
+        self,
+        date_input,
+        ticker_input,
+        type_input,
+        shares_input,
+        price_input,
+        currency_input,
+        commission_input,
+    ):
+        ticker_input, shares_input, commission_input = (
+            normalize_transaction_form_values(
+                type_input, ticker_input, shares_input, commission_input
+            )
         )
         try:
-            add_transactions(date_input, ticker_input, type_input, shares_input, price_input, currency_input,
-                             commission_input)
+            add_transactions(
+                date_input,
+                ticker_input,
+                type_input,
+                shares_input,
+                price_input,
+                currency_input,
+                commission_input,
+            )
         except Exception as ex:
-            ui.notify(f'Nie dodano transakcji: {ex}', color='red', duration=10.0)
+            ui.notify(f"Nie dodano transakcji: {ex}", color="red", duration=10.0)
             return
         try:
             self._update_state()
             self._start_market_refresh()
         except Exception as ex:
             ui.notify(
-                f'Transakcja została dodana, ale nie udało się odświeżyć panelu: {ex}',
-                color='red',
+                f"Transakcja została dodana, ale nie udało się odświeżyć panelu: {ex}",
+                color="red",
                 duration=10.0,
             )
             return
-        ui.notify('Transakcja została pomyślnie dodana!', color='green')
+        ui.notify("Transakcja została pomyślnie dodana!", color="green")
 
     async def _handle_refresh(self):
         self._update_state()
         await self._start_market_refresh()
-        ui.notify('Dane portfela zostały odświeżone!', color='green')
+        ui.notify("Dane portfela zostały odświeżone!", color="green")
 
     def _selected_transaction(self, table):
         if not table.selected:
-            ui.notify('Najpierw wybierz transakcję.', color='orange')
+            ui.notify("Najpierw wybierz transakcję.", color="orange")
             return None
         return table.selected[0]
 
@@ -625,53 +823,76 @@ class Dashboard:
         transaction = self._selected_transaction(table)
         if transaction is None:
             return
-        with ui.dialog() as dialog, ui.card().classes('w-96 bg-slate-800 text-white'):
-            ui.label(f"Edytuj transakcję #{transaction['id']}").classes('text-lg font-bold')
-            date_input = ui.date(value=transaction['date'])
+        with ui.dialog() as dialog, card("w-96"):
+            section_title(
+                f"Edytuj transakcję #{transaction['id']}", "text-lg font-bold"
+            )
+            date_input = ui.date(value=transaction["date"])
             type_input = ui.select(
-                label='Typ',
-                value=transaction['type'],
+                label="Typ",
+                value=transaction["type"],
                 options=sorted(SUPPORTED_OPERATION_TYPES),
             )
             ticker_container = ui.column()
             with ticker_container:
-                ticker_input = ui.input(label='Ticker', value=transaction['ticker'])
+                ticker_input = ui.input(label="Ticker", value=transaction["ticker"])
             shares_container = ui.column()
             with shares_container:
-                shares_input = ui.number(label='Ilość', value=transaction['shares'], precision=2)
-            currency_input = ui.input(label='Waluta', value=transaction['currency'])
-            price_input = ui.number(label='Cena / kwota', value=transaction['price'], precision=2)
+                shares_input = ui.number(
+                    label="Ilość", value=transaction["shares"], precision=2
+                )
+            currency_input = ui.input(label="Waluta", value=transaction["currency"])
+            price_input = ui.number(
+                label="Cena / kwota", value=transaction["price"], precision=2
+            )
             commission_container = ui.column()
             with commission_container:
-                commission_input = ui.number(label='Prowizja', value=transaction['commission'], precision=2)
+                commission_input = ui.number(
+                    label="Prowizja", value=transaction["commission"], precision=2
+                )
 
             def update_field_visibility():
                 config = transaction_field_config(type_input.value)
-                ticker_container.set_visibility(config['show_ticker'])
-                shares_container.set_visibility(config['show_shares'])
-                commission_container.set_visibility(config['show_commission'])
-                price_input.label = config['price_label']
+                ticker_container.set_visibility(config["show_ticker"])
+                shares_container.set_visibility(config["show_shares"])
+                commission_container.set_visibility(config["show_commission"])
+                price_input.label = config["price_label"]
 
             type_input.on_value_change(update_field_visibility)
             update_field_visibility()
-            with ui.row().classes('justify-end gap-2'):
-                ui.button('Anuluj', on_click=dialog.close)
-                ui.button('Zapisz', on_click=lambda: self._save_transaction_edit(
-                    dialog,
-                    transaction['id'],
-                    date_input.value,
-                    ticker_input.value,
-                    type_input.value,
-                    shares_input.value,
-                    price_input.value,
-                    currency_input.value,
-                    commission_input.value,
-                ))
+            with ui.row().classes("justify-end gap-2"):
+                ui.button("Anuluj", on_click=dialog.close)
+                ui.button(
+                    "Zapisz",
+                    on_click=lambda: self._save_transaction_edit(
+                        dialog,
+                        transaction["id"],
+                        date_input.value,
+                        ticker_input.value,
+                        type_input.value,
+                        shares_input.value,
+                        price_input.value,
+                        currency_input.value,
+                        commission_input.value,
+                    ),
+                )
         dialog.open()
 
-    def _save_transaction_edit(self, dialog, transaction_id, date, ticker, type_, shares, price, currency,
-                               commission):
-        ticker, shares, commission = normalize_transaction_form_values(type_, ticker, shares, commission)
+    def _save_transaction_edit(
+        self,
+        dialog,
+        transaction_id,
+        date,
+        ticker,
+        type_,
+        shares,
+        price,
+        currency,
+        commission,
+    ):
+        ticker, shares, commission = normalize_transaction_form_values(
+            type_, ticker, shares, commission
+        )
         try:
             update_transaction(
                 transaction_id,
@@ -686,19 +907,29 @@ class Dashboard:
             dialog.close()
             self._update_state()
             self._start_market_refresh()
-            ui.notify('Transakcja została zaktualizowana i objęta audytem.', color='green')
+            ui.notify(
+                "Transakcja została zaktualizowana i objęta audytem.", color="green"
+            )
         except Exception as ex:
-            ui.notify(f'Nie zaktualizowano transakcji: {ex}', color='red', duration=10.0)
+            ui.notify(
+                f"Nie zaktualizowano transakcji: {ex}", color="red", duration=10.0
+            )
 
     def _open_delete_transaction_dialog(self, table):
         transaction = self._selected_transaction(table)
         if transaction is None:
             return
-        with ui.dialog() as dialog, ui.card().classes('bg-slate-800 text-white'):
+        with ui.dialog() as dialog, card():
             ui.label(f"Czy na pewno usunąć transakcję #{transaction['id']}?")
-            with ui.row().classes('justify-end gap-2'):
-                ui.button('Anuluj', on_click=dialog.close)
-                ui.button('Usuń', color='red', on_click=lambda: self._remove_transaction(dialog, transaction['id']))
+            with ui.row().classes("justify-end gap-2"):
+                ui.button("Anuluj", on_click=dialog.close)
+                ui.button(
+                    "Usuń",
+                    color="red",
+                    on_click=lambda: self._remove_transaction(
+                        dialog, transaction["id"]
+                    ),
+                )
         dialog.open()
 
     def _remove_transaction(self, dialog, transaction_id):
@@ -707,17 +938,18 @@ class Dashboard:
             dialog.close()
             self._update_state()
             self._start_market_refresh()
-            ui.notify('Transakcja została usunięta i objęta audytem.', color='green')
+            ui.notify("Transakcja została usunięta i objęta audytem.", color="green")
         except Exception as ex:
-            ui.notify(f'Nie usunięto transakcji: {ex}', color='red', duration=10.0)
+            ui.notify(f"Nie usunięto transakcji: {ex}", color="red", duration=10.0)
 
     async def _handle_csv_upload(self, e):
         import io
         import inspect
+
         try:
-            if hasattr(e, 'file'):
+            if hasattr(e, "file"):
                 res = e.file.read()
-            elif hasattr(e, 'content'):
+            elif hasattr(e, "content"):
                 res = e.content.read()
             else:
                 raise AttributeError("Brak atrybutu pliku w obiekcie zdarzenia.")
@@ -726,93 +958,105 @@ class Dashboard:
             else:
                 content_bytes = res
             try:
-                df = pd.read_csv(io.BytesIO(content_bytes), sep=None, engine='python')
+                df = pd.read_csv(io.BytesIO(content_bytes), sep=None, engine="python")
             except Exception:
-                df = pd.read_csv(io.BytesIO(content_bytes), sep=';')
+                df = pd.read_csv(io.BytesIO(content_bytes), sep=";")
             df.columns = [str(c).lower().strip() for c in df.columns]
             column_mapping = {
-                'time': 'date', 'data': 'date',
-                'symbol': 'ticker', 'akcja': 'ticker',
-                'shares': 'shares', 'ilosc': 'shares', 'ilość': 'shares',
-                'price': 'price', 'cena': 'price',
-                'commission': 'commission', 'prowizja': 'commission',
-                'currency': 'currency', 'waluta': 'currency'
+                "time": "date",
+                "data": "date",
+                "symbol": "ticker",
+                "akcja": "ticker",
+                "shares": "shares",
+                "ilosc": "shares",
+                "ilość": "shares",
+                "price": "price",
+                "cena": "price",
+                "commission": "commission",
+                "prowizja": "commission",
+                "currency": "currency",
+                "waluta": "currency",
             }
             df = df.rename(columns=column_mapping)
             required_defaults = {
-                'currency': DEFAULT_CURRENCY,
-                'commission': 0.0,
-                'shares': 0.0,
-                'price': 0.0
+                "currency": DEFAULT_CURRENCY,
+                "commission": 0.0,
+                "shares": 0.0,
+                "price": 0.0,
             }
             for col, default_val in required_defaults.items():
                 if col not in df.columns:
                     df[col] = default_val
-            if 'date' in df.columns:
-                df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
+            if "date" in df.columns:
+                df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
             add_transactions_df(df)
         except Exception as ex:
-            ui.notify(f'Błąd podczas wczytywania pliku: {ex}', color='red', duration=10.0)
+            ui.notify(
+                f"Błąd podczas wczytywania pliku: {ex}", color="red", duration=10.0
+            )
             return
         try:
             self._update_state()
             self._start_market_refresh()
         except Exception as ex:
             ui.notify(
-                f'Transakcje zostały dodane, ale nie udało się odświeżyć panelu: {ex}',
-                color='red',
+                f"Transakcje zostały dodane, ale nie udało się odświeżyć panelu: {ex}",
+                color="red",
                 duration=10.0,
             )
             return
-        ui.notify(f'Pomyślnie załadowano {len(df)} transakcji!', color='green')
+        ui.notify(f"Pomyślnie załadowano {len(df)} transakcji!", color="green")
 
     ### ---Build UI--- ###
 
     def build(self):
-        ui.add_head_html('<style>.q-field__native { justify-content: center; }</style>')
+        ui.add_head_html("<style>.q-field__native { justify-content: center; }</style>")
         ui.timer(0.1, self._start_market_refresh, once=True)
 
-        with ui.tabs().classes('w-full') as tabs:
-            tab_general = ui.tab('Ogólne')
-            tab_details = ui.tab('Szczegóły')
-            tab_data_settings = ui.tab('Dane i Ustawienia')
+        with ui.tabs().classes("w-full") as tabs:
+            tab_general = ui.tab("Ogólne")
+            tab_details = ui.tab("Szczegóły")
+            tab_data_settings = ui.tab("Dane i Ustawienia")
 
-        with ui.tab_panels(tabs, value=tab_general).classes('w-full bg-transparent'):
+        with ui.tab_panels(tabs, value=tab_general).classes("w-full bg-transparent"):
             with ui.tab_panel(tab_general):
                 self.build_market_status()
-                with ui.row().classes('w-full justify-between flex-nowrap'):
+                with ui.row().classes("w-full justify-between flex-nowrap"):
                     self.build_kpi_cards()
                     self.build_pie_chart()
-                with ui.row().classes('w-full justify-between flex-nowrap'):
-                    with ui.column().classes('gap-2'):
+                with ui.row().classes("w-full justify-between flex-nowrap"):
+                    with ui.column().classes("gap-2"):
                         self.build_main_chart_days_controls()
                         self.build_chart_mode_controls()
-                    with ui.element('div').classes('grow'):
+                    with ui.element("div").classes("grow"):
                         self.build_main_chart()
 
             with ui.tab_panel(tab_details):
-                with ui.row().classes('w-full justify-between flex-nowrap'):
-                    with ui.column().classes('gap-2'):
+                with ui.row().classes("w-full justify-between flex-nowrap"):
+                    with ui.column().classes("gap-2"):
                         self.build_ticker_selection_controls()
                         self.build_details_chart_days_controls()
-                    with ui.element('div').classes('grow'):
+                    with ui.element("div").classes("grow"):
                         self.build_ticker_details_chart()
-                with ui.row().classes('w-full justify-between flex-nowrap'):
+                with ui.row().classes("w-full justify-between flex-nowrap"):
                     self.build_best_worst_transactions()
 
             with ui.tab_panel(tab_data_settings):
-                with ui.row().classes('w-full flex-nowrap'):
+                with ui.row().classes("w-full flex-nowrap"):
                     self.build_insert_transaction_form()
                     self.build_csv_upload_form()
                     self.build_export_form()
                     self.build_refresh_button()
-                with ui.card().classes('w-full bg-slate-800 text-white mt-4'):
-                    ui.label('Zarządzanie transakcjami').classes('text-lg font-bold mb-3')
+                with card("w-full mt-4"):
+                    section_title(
+                        "Zarządzanie transakcjami", "text-lg font-bold mb-3"
+                    )
                     self.build_transaction_filters()
                     self.build_transactions_table()
+
 
 if __name__ in {"__main__", "__mp_main__"}:
     init_db()
     dashboard = Dashboard()
     dashboard.build()
-    ui.run(title='StockFlow', port=8001, dark=True, reload=False, host='0.0.0.0')
+    ui.run(title="StockFlow", port=8001, dark=True, reload=False, host="0.0.0.0")
