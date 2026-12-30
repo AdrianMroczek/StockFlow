@@ -46,7 +46,7 @@ def card(classes=""):
 
 
 def kpi_card(label, value, value_classes="text-2xl font-bold"):
-    with card("w-64"):
+    with card("w-full"):
         ui.label(label).classes(f"text-sm {MUTED_TEXT_CLASSES}")
         ui.label(value).classes(value_classes)
 
@@ -215,7 +215,9 @@ class Dashboard:
             if pd.isna(profit)
             else f"{profit:.2f} PLN ({profit_percentage:.2f}%)"
         )
-        with ui.row().classes("w-auto gap-4 mb-4"):
+        with ui.element("div").classes(
+                "grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-4 mb-4 w-full"
+        ):
             kpi_card(
                 "Wartość Portfela", self._format_money(self.latest["portfolio_value"])
             )
@@ -235,7 +237,7 @@ class Dashboard:
     @ui.refreshable
     def build_pie_chart(self):
         if self.composition.empty or self.composition["value"].sum() == 0:
-            with card("w-96 h-96 items-center justify-center"):
+            with card("w-full h-96 items-center justify-center"):
                 message = (
                     "Brak notowań rynku - wycena jest niedostępna"
                     if self.portfolio.has_open_holdings
@@ -279,12 +281,12 @@ class Dashboard:
             ]
         )
         fig_pie.update_layout(margin=dict(t=0, b=0, l=0, r=0), template="plotly_dark")
-        ui.plotly(fig_pie).classes("w-auto h-96")
+        ui.plotly(fig_pie).classes("w-full h-96")
 
     @ui.refreshable
     def build_main_chart(self):
         if self.df_history.empty:
-            with card("w-full h-96 items-center justify-center"):
+            with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
                 ui.label("Brak historii portfela").classes(MUTED_TEXT_CLASSES)
             return
         max_date = self.df_history["date"].max()
@@ -292,7 +294,7 @@ class Dashboard:
         df_filtered = self.df_history[self.df_history["date"] >= start_date].copy()
         chart_column = "portfolio_value" if self.chart_mode == "all" else "profit"
         if df_filtered[chart_column].dropna().empty:
-            with card("w-full h-96 items-center justify-center"):
+            with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
                 ui.label("Wycena niedostępna z powodu braku notowań rynku").classes(MUTED_TEXT_CLASSES)
             return
         fig = go.Figure()
@@ -365,7 +367,7 @@ class Dashboard:
             )
             fig.update_yaxes(range=[min_yaxis, max_yaxis], tickformat=".2f")
             fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template="plotly_dark")
-        ui.plotly(fig).classes("w-full h-96")
+        ui.plotly(fig).classes("w-full h-[clamp(320px,55vh,560px)]")
 
     @ui.refreshable
     def build_ticker_selection_controls(self):
@@ -383,12 +385,12 @@ class Dashboard:
             self.selected_ticker is None
             or self.selected_ticker not in self.portfolio.tickers
         ):
-            with card("w-full h-96 items-center justify-center"):
+            with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
                 ui.label("Wybierz spółkę, aby zobaczyć szczegóły").classes(MUTED_TEXT_CLASSES)
             return
         df_ticker_details = self.portfolio.get_ticker_history_ohlc(self.selected_ticker)
         if df_ticker_details.empty:
-            with card("w-full h-96 items-center justify-center"):
+            with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
                 ui.label("Ładowanie danych OHLC lub brak dostępnych notowań").classes(MUTED_TEXT_CLASSES)
             return
         max_date = df_ticker_details.index.max()
@@ -430,7 +432,7 @@ class Dashboard:
             )
         )
         fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template="plotly_dark")
-        ui.plotly(fig).classes("w-full h-96")
+        ui.plotly(fig).classes("w-full h-[clamp(320px,55vh,560px)]")
 
     def build_transaction_filters(self):
         type_options = {"ALL": "Wszystkie typy"} | {
@@ -540,21 +542,21 @@ class Dashboard:
         best_three = ranking.head(3)
         worst_three = ranking.tail(3)
         with ui.row().classes("w-full gap-4"):
-            with card("w-64"):
+            with card("w-full sm:w-64"):
                 section_title("Największy zysk z tickera")
                 ui.table.from_pandas(best_three).classes(
                     "w-full bg-slate-800 text-green"
                 )
-            with card("w-64"):
+            with card("w-full sm:w-64"):
                 section_title("Największa strata z tickera")
                 ui.table.from_pandas(worst_three).classes(
                     "w-full bg-slate-800 text-red"
                 )
 
     def build_insert_transaction_form(self):
-        with card("w-auto"):
+        with card("w-full lg:w-auto max-w-full"):
             section_title("Dodaj Transakcję")
-            with ui.row().classes("w-auto gap-4 items-start"):
+            with ui.row().classes("w-auto gap-4 items-start flex-wrap"):
                 with ui.column().classes("gap-4"):
                     date_input = (
                         ui.date()
@@ -622,14 +624,14 @@ class Dashboard:
             update_field_visibility()
 
     def build_csv_upload_form(self):
-        with card("w-96 mt-4"):
+        with card("w-full sm:w-96 max-w-full mt-4"):
             section_title("Wgraj Transakcje z CSV")
             ui.upload(on_upload=self._handle_csv_upload, auto_upload=True).classes(
                 "max-w-full"
             ).props("color=blue-grey-9 text-white")
 
     def build_export_form(self):
-        with card("w-72 mt-4"):
+        with card("w-full sm:w-72 max-w-full mt-4"):
             section_title("Eksportuj transakcje")
             with ui.row().classes("gap-2"):
                 ui.button(
@@ -823,7 +825,7 @@ class Dashboard:
         transaction = self._selected_transaction(table)
         if transaction is None:
             return
-        with ui.dialog() as dialog, card("w-96"):
+        with ui.dialog() as dialog, card("w-full sm:w-96 max-w-[calc(100vw-2rem)]"):
             section_title(
                 f"Edytuj transakcję #{transaction['id']}", "text-lg font-bold"
             )
@@ -1021,28 +1023,32 @@ class Dashboard:
         with ui.tab_panels(tabs, value=tab_general).classes("w-full bg-transparent"):
             with ui.tab_panel(tab_general):
                 self.build_market_status()
-                with ui.row().classes("w-full justify-between flex-nowrap"):
-                    self.build_kpi_cards()
-                    self.build_pie_chart()
-                with ui.row().classes("w-full justify-between flex-nowrap"):
-                    with ui.column().classes("gap-2"):
+                with ui.row().classes(
+                    "w-full flex-col xl:flex-row xl:flex-nowrap gap-4 items-start"
+                ):
+                    with ui.element("div").classes("w-full xl:w-auto grow min-w-0"):
+                        self.build_kpi_cards()
+                    with ui.element("div").classes("w-full xl:w-96 shrink-0"):
+                        self.build_pie_chart()
+                with ui.row().classes("w-full flex-col md:flex-row md:flex-nowrap gap-4"):
+                    with ui.column().classes("flex flex-row md:flex-col gap-2 flex-wrap"):
                         self.build_main_chart_days_controls()
                         self.build_chart_mode_controls()
-                    with ui.element("div").classes("grow"):
+                    with ui.element("div").classes("w-full md:w-auto grow min-w-0"):
                         self.build_main_chart()
 
             with ui.tab_panel(tab_details):
-                with ui.row().classes("w-full justify-between flex-nowrap"):
-                    with ui.column().classes("gap-2"):
+                with ui.row().classes("w-full flex-col md:flex-row md:flex-nowrap gap-4"):
+                    with ui.column().classes("flex flex-row md:flex-col gap-2 flex-wrap"):
                         self.build_ticker_selection_controls()
                         self.build_details_chart_days_controls()
-                    with ui.element("div").classes("grow"):
+                    with ui.element("div").classes("w-full md:w-auto grow min-w-0"):
                         self.build_ticker_details_chart()
-                with ui.row().classes("w-full justify-between flex-nowrap"):
+                with ui.row().classes("w-full flex-wrap gap-4"):
                     self.build_best_worst_transactions()
 
             with ui.tab_panel(tab_data_settings):
-                with ui.row().classes("w-full flex-nowrap"):
+                with ui.row().classes("w-full flex-wrap gap-4 items-start"):
                     self.build_insert_transaction_form()
                     self.build_csv_upload_form()
                     self.build_export_form()
