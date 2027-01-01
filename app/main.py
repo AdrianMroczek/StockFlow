@@ -1,5 +1,7 @@
 import asyncio
+import os
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 
 import pandas as pd
 from charts import (
@@ -32,7 +34,7 @@ from database import (
     rename_portfolio,
     update_transaction,
 )
-from nicegui import ui
+from nicegui import app, ui
 from portfolio import (
     Portfolio,
     calculate_year_return,
@@ -82,6 +84,171 @@ CHART_RANGE_OPTIONS = (
     (1826, "5R"),
     (None, "Max"),
 )
+TAB_GENERAL = "general"
+TAB_DETAILS = "details"
+TAB_DATA = "data"
+VALID_TABS = (TAB_GENERAL, TAB_DETAILS, TAB_DATA)
+VALID_RANGE_DAYS = frozenset(days for days, _ in CHART_RANGE_OPTIONS)
+VALID_CHART_MODES = frozenset(mode for mode, _ in PORTFOLIO_CHART_MODES)
+VALID_MA_MODES = frozenset({"SMA", "EMA"})
+STORAGE_SECRET = os.environ.get(
+    "STOCKFLOW_STORAGE_SECRET", "stockflow-local-dev-secret"
+)
+VIEW_STATE_STORAGE_KEY = "view_state"
+GRID_STATES_STORAGE_KEY = "grid_states"
+
+
+@dataclass
+class ViewState:
+    active_portfolio_id: int | None = None
+    active_tab: str = TAB_GENERAL
+    selected_ticker: str | None = None
+    main_days: int | None = DEFAULT_CHART_DAYS
+    details_days: int | None = DEFAULT_CHART_DAYS
+    chart_mode: str = "value"
+    ma_mode: str = "SMA"
+    selected_return_year: int | None = None
+
+
+def _safe_int_or_none(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sanitize_range_days(value):
+    if value is None:
+        return None
+    parsed = _safe_int_or_none(value)
+    if parsed is None or parsed not in VALID_RANGE_DAYS:
+        return DEFAULT_CHART_DAYS
+    return parsed
+
+
+def load_view_state(storage, default_portfolio_id=None):
+    raw = storage.get(VIEW_STATE_STORAGE_KEY) if storage is not None else None
+    if not isinstance(raw, dict):
+        return ViewState(active_portfolio_id=default_portfolio_id)
+
+    portfolio_id = _safe_int_or_none(raw.get("active_portfolio_id"))
+    if portfolio_id is None:
+        portfolio_id = default_portfolio_id
+
+    active_tab = raw.get("active_tab")
+    if active_tab not in VALID_TABS:
+        active_tab = TAB_GENERAL
+
+    selected_ticker = raw.get("selected_ticker")
+    if not isinstance(selected_ticker, str) or not selected_ticker.strip():
+        selected_ticker = None
+
+    main_days = _sanitize_range_days(raw.get("main_days", DEFAULT_CHART_DAYS))
+    details_days = _sanitize_range_days(raw.get("details_days", DEFAULT_CHART_DAYS))
+
+    chart_mode = raw.get("chart_mode")
+    if chart_mode not in VALID_CHART_MODES:
+        chart_mode = "value"
+
+    ma_mode = raw.get("ma_mode")
+    if ma_mode not in VALID_MA_MODES:
+        ma_mode = "SMA"
+
+    selected_return_year = _safe_int_or_none(raw.get("selected_return_year"))
+
+    return ViewState(
+        active_portfolio_id=portfolio_id,
+        active_tab=active_tab,
+        selected_ticker=selected_ticker,
+        main_days=main_days,
+        details_days=details_days,
+        chart_mode=chart_mode,
+        ma_mode=ma_mode,
+        selected_return_year=selected_return_year,
+    )
+
+
+def save_view_state(storage, state):
+    if storage is None or not isinstance(state, ViewState):
+        return
+    storage[VIEW_STATE_STORAGE_KEY] = asdict(state)
+
+
+def load_grid_state(storage, grid_key):
+    if storage is None:
+        return None
+    all_states = storage.get(GRID_STATES_STORAGE_KEY)
+    if not isinstance(all_states, dict):
+        return None
+    entry = all_states.get(grid_key)
+    if not isinstance(entry, dict):
+        return None
+    column_state = entry.get("column_state")
+    filter_model = entry.get("filter_model")
+    return {
+        "column_state": column_state if isinstance(column_state, list) else None,
+        "filter_model": filter_model if isinstance(filter_model, dict) else None,
+    }
+
+
+def save_grid_state(storage, grid_key, column_state, filter_model):
+    if storage is None:
+        return
+    all_states = dict(storage.get(GRID_STATES_STORAGE_KEY) or {})
+    all_states[grid_key] = {
+        "column_state": column_state if isinstance(column_state, list) else None,
+        "filter_model": filter_model if isinstance(filter_model, dict) else None,
+    }
+    storage[GRID_STATES_STORAGE_KEY] = all_states
+
+
+def get_searchable_tickers(portfolio_tickers, transactions_df=None):
+    tickers = {
+        str(ticker).strip().upper()
+        for ticker in (portfolio_tickers or ())
+        if str(ticker).strip() and str(ticker).strip().upper() != DEFAULT_CURRENCY
+    }
+    if transactions_df is not None and not transactions_df.empty:
+        security_rows = transactions_df[
+            transactions_df["type"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .str.upper()
+            .isin(SECURITY_OPERATION_TYPES)
+        ]
+        for value in security_rows["ticker"].dropna().tolist():
+            symbol = str(value).strip().upper()
+            if symbol and symbol != DEFAULT_CURRENCY:
+                tickers.add(symbol)
+    return sorted(tickers)
+
+
+SHORTCUT_ACTIONS = {
+    "1": "tab_general",
+    "2": "tab_details",
+    "3": "tab_data",
+    "r": "refresh",
+    "n": "new_transaction",
+    "/": "focus_search",
+}
+
+
+def resolve_keyboard_shortcut(
+    key,
+    *,
+    ctrl=False,
+    meta=False,
+    alt=False,
+    is_keydown=True,
+    blocked_by_ui=False,
+):
+    if not is_keydown or blocked_by_ui or ctrl or meta or alt:
+        return None
+    normalized = str(key or "").lower()
+    return SHORTCUT_ACTIONS.get(normalized)
 
 
 @contextmanager
@@ -247,7 +414,7 @@ def calculate_kpi_deltas(history_df, positions_df):
             if latest_val > 0 and not pd.isna(latest_cash):
                 result["cash_weight_pct"] = latest_cash / latest_val * 100
 
-            weekdays = valid[valid["date"].dt.dayofweek < 5]
+            weekdays = valid[valid["date"].dt.day_of_week < 5]
             ref_series = weekdays if len(weekdays) >= 2 else valid
             if len(ref_series) >= 2:
                 prev_row = ref_series.iloc[-2]
@@ -393,27 +560,96 @@ def normalize_transaction_form_values(operation_type, ticker, shares, commission
 
 
 class Dashboard:
-    def __init__(self):
+    def __init__(self, storage=None):
         self._market_refresh_task = None
         self._last_market_notice = None
-        self.main_days = DEFAULT_CHART_DAYS
-        self.details_days = DEFAULT_CHART_DAYS
-        self.ma_mode = "SMA"
-        self.chart_mode = "value"
-        self.selected_return_year = None
+        self._storage_override = storage
         self.tabs = None
-        self.tab_details = None
+        self._ticker_search_select = None
+        self._new_tx_ticker_input = None
         self.portfolios = list_portfolios()
-        self.active_portfolio_id = (
+        default_portfolio_id = (
             int(self.portfolios.iloc[0]["id"]) if not self.portfolios.empty else None
+        )
+        self.view_state = load_view_state(
+            self._get_user_storage(), default_portfolio_id=default_portfolio_id
         )
         self._update_state(refresh_ui=False)
 
+    def _get_user_storage(self):
+        if self._storage_override is not None:
+            return self._storage_override
+        try:
+            return app.storage.user
+        except RuntimeError:
+            return None
+
+    def _persist_view_state(self):
+        save_view_state(self._get_user_storage(), self.view_state)
+
+    def _attach_grid_persistence(self, grid, grid_key):
+        grid.on(
+            "gridReady",
+            lambda _e, g=grid, k=grid_key: self._restore_grid_state(g, k),
+        )
+        grid.on(
+            "sortChanged",
+            lambda _e, g=grid, k=grid_key: self._save_grid_state(g, k),
+        )
+        grid.on(
+            "filterChanged",
+            lambda _e, g=grid, k=grid_key: self._save_grid_state(g, k),
+        )
+        grid.on(
+            "columnResized",
+            lambda e, g=grid, k=grid_key: (
+                self._save_grid_state(g, k)
+                if isinstance(e.args, dict) and e.args.get("finished")
+                else None
+            ),
+        )
+        grid.on(
+            "columnMoved",
+            lambda e, g=grid, k=grid_key: (
+                self._save_grid_state(g, k)
+                if isinstance(e.args, dict) and e.args.get("finished")
+                else None
+            ),
+        )
+
+    async def _restore_grid_state(self, grid, grid_key):
+        saved = load_grid_state(self._get_user_storage(), grid_key)
+        if not saved:
+            return
+        try:
+            if saved["column_state"]:
+                await grid.run_grid_method(
+                    "applyColumnState",
+                    {"state": saved["column_state"], "applyOrder": True},
+                )
+            if saved["filter_model"] is not None:
+                await grid.run_grid_method("setFilterModel", saved["filter_model"])
+        except Exception:  # noqa: BLE001
+            return
+
+    async def _save_grid_state(self, grid, grid_key):
+        storage = self._get_user_storage()
+        if storage is None:
+            return
+        try:
+            column_state = await grid.run_grid_method("getColumnState")
+            filter_model = await grid.run_grid_method("getFilterModel")
+        except Exception:  # noqa: BLE001
+            return
+        save_grid_state(storage, grid_key, column_state, filter_model)
+
     @property
     def active_portfolio_name(self):
-        if self.active_portfolio_id is None or self.portfolios.empty:
+        if self.view_state.active_portfolio_id is None or self.portfolios.empty:
             return None
-        match = self.portfolios[self.portfolios["id"].eq(self.active_portfolio_id)]
+        match = self.portfolios[
+            self.portfolios["id"].eq(self.view_state.active_portfolio_id)
+        ]
         return str(match.iloc[0]["name"]) if not match.empty else None
 
     def _apply_portfolio_state(self):
@@ -431,28 +667,29 @@ class Dashboard:
             }
         )
         if self.portfolio.tickers and (
-            not hasattr(self, "selected_ticker")
-            or self.selected_ticker is None
-            or self.selected_ticker not in self.portfolio.tickers
+            self.view_state.selected_ticker is None
+            or self.view_state.selected_ticker not in self.portfolio.tickers
         ):
-            self.selected_ticker = self.portfolio.tickers[0]
+            self.view_state.selected_ticker = self.portfolio.tickers[0]
         elif not self.portfolio.tickers:
-            self.selected_ticker = None
+            self.view_state.selected_ticker = None
         available_years = get_available_return_years(self.df_history)
         current_year = int(pd.Timestamp.today().year)
         if not available_years:
-            self.selected_return_year = None
-        elif self.selected_return_year not in available_years:
-            self.selected_return_year = (
+            self.view_state.selected_return_year = None
+        elif self.view_state.selected_return_year not in available_years:
+            self.view_state.selected_return_year = (
                 current_year if current_year in available_years else available_years[0]
             )
 
     def _update_state(self, refresh_ui=True):
         self.portfolios = list_portfolios()
         portfolio_ids = [int(value) for value in self.portfolios["id"].tolist()]
-        if self.active_portfolio_id not in portfolio_ids:
-            self.active_portfolio_id = portfolio_ids[0] if portfolio_ids else None
-        if self.active_portfolio_id is None:
+        if self.view_state.active_portfolio_id not in portfolio_ids:
+            self.view_state.active_portfolio_id = (
+                portfolio_ids[0] if portfolio_ids else None
+            )
+        if self.view_state.active_portfolio_id is None:
             self.transactions = pd.DataFrame(
                 columns=[
                     "id",
@@ -467,9 +704,12 @@ class Dashboard:
                 ]
             )
         else:
-            self.transactions = get_all_transactions(self.active_portfolio_id)
+            self.transactions = get_all_transactions(
+                self.view_state.active_portfolio_id
+            )
         self.portfolio = Portfolio(self.transactions, refresh_prices=False)
         self._apply_portfolio_state()
+        self._persist_view_state()
         if refresh_ui:
             self.build_app_header.refresh()
             self.build_kpi_cards.refresh()
@@ -548,10 +788,10 @@ class Dashboard:
             ):
                 with ui.row().classes("items-center gap-4 flex-wrap"):
                     ui.label("StockFlow").classes("text-xl font-bold")
-                    if self.active_portfolio_id is not None:
+                    if self.view_state.active_portfolio_id is not None:
                         ui.select(
                             label="Portfel",
-                            value=self.active_portfolio_id,
+                            value=self.view_state.active_portfolio_id,
                             options={
                                 int(row["id"]): str(row["name"])
                                 for _, row in self.portfolios.iterrows()
@@ -571,6 +811,23 @@ class Dashboard:
                             on_click=self._open_delete_portfolio_dialog,
                             color="red",
                         ).props("outline")
+                        searchable_tickers = get_searchable_tickers(
+                            self.portfolio.tickers, self.transactions
+                        )
+                        self._ticker_search_select = (
+                            ui.select(
+                                options=searchable_tickers,
+                                value=None,
+                                with_input=True,
+                                clearable=True,
+                                label="Szukaj tickera (/)",
+                                on_change=lambda e: self._handle_ticker_search_select(
+                                    e.value
+                                ),
+                            )
+                            .classes("w-48")
+                            .props("dense outlined hide-bottom-space")
+                        )
                     ui.label(f"Stan notowań: {state_label}").classes("text-sm")
                     if self.portfolio.estimated_tickers:
                         estimated = ", ".join(sorted(self.portfolio.estimated_tickers))
@@ -578,6 +835,9 @@ class Dashboard:
                             "text-sm text-amber-400"
                         )
                 with ui.row().classes("items-center gap-4 flex-wrap"):
+                    ui.label(
+                        "Skróty: 1/2/3 zakładki · R odśwież · N nowa transakcja · / szukaj"
+                    ).classes(f"text-xs {MUTED_TEXT_CLASSES}")
                     ui.label(
                         f"Ostatnia aktualizacja: {updated_label} · "
                         f"Waluta: {DEFAULT_CURRENCY} · Źródło: {MARKET_DATA_PROVIDER}"
@@ -646,9 +906,11 @@ class Dashboard:
         available_years = get_available_return_years(self.df_history)
         year_return = (
             calculate_year_return(
-                self.df_history, self.transactions, self.selected_return_year
+                self.df_history,
+                self.transactions,
+                self.view_state.selected_return_year,
             )
-            if self.selected_return_year is not None
+            if self.view_state.selected_return_year is not None
             else None
         )
         with ui.element("div").classes(
@@ -685,7 +947,7 @@ class Dashboard:
                     ui.label(title_text).classes(f"text-sm {MUTED_TEXT_CLASSES}")
                     if available_years:
                         ui.select(
-                            value=self.selected_return_year,
+                            value=self.view_state.selected_return_year,
                             options={y: str(y) for y in available_years},
                             on_change=lambda e: self._handle_return_year_change(
                                 e.value
@@ -848,6 +1110,7 @@ class Dashboard:
             # Override NiceGUI's fixed .nicegui-aggrid height (16rem) so autoHeight stays inside the card.
             grid = ui.aggrid(options).classes("w-full").style("height: auto")
             grid.on("rowClicked", self._handle_position_click)
+            self._attach_grid_persistence(grid, "positions")
 
     @ui.refreshable
     def build_pie_chart(self):
@@ -872,15 +1135,15 @@ class Dashboard:
             with card("w-full h-[clamp(340px,55vh,560px)] items-center justify-center"):
                 ui.label("Brak historii portfela").classes(MUTED_TEXT_CLASSES)
             return
-        if self.main_days is None:
+        if self.view_state.main_days is None:
             df_filtered = self.df_history
         else:
             max_date = self.df_history["date"].max()
-            start_date = max_date - pd.Timedelta(days=self.main_days)
+            start_date = max_date - pd.Timedelta(days=self.view_state.main_days)
             df_filtered = self.df_history[self.df_history["date"] >= start_date]
         option = build_portfolio_history_option(
             df_filtered,
-            mode=self.chart_mode,
+            mode=self.view_state.chart_mode,
             full_history=self.df_history,
         )
         if not option:
@@ -899,7 +1162,7 @@ class Dashboard:
         with ui.row().classes("w-auto gap-4 items-center"):
             options = self.portfolio.tickers if self.portfolio.tickers else []
             ui.select(
-                value=self.selected_ticker,
+                value=self.view_state.selected_ticker,
                 options=options,
                 on_change=lambda e: self._handle_ticker_selection(e.value),
             ).classes(SELECT_CLASSES)
@@ -907,8 +1170,8 @@ class Dashboard:
     @ui.refreshable
     def build_ticker_details_chart(self):
         if (
-            self.selected_ticker is None
-            or self.selected_ticker not in self.portfolio.tickers
+            self.view_state.selected_ticker is None
+            or self.view_state.selected_ticker not in self.portfolio.tickers
         ):
             with card(
                 "w-full h-[clamp(380px,60vh,640px)] items-center justify-center mb-4"
@@ -918,7 +1181,7 @@ class Dashboard:
                 )
             return
         df_ticker_details = self.portfolio.get_ticker_history_ohlc(
-            self.selected_ticker
+            self.view_state.selected_ticker
         ).sort_index()
         if df_ticker_details.empty:
             with card(
@@ -930,15 +1193,17 @@ class Dashboard:
             return
         # Compute averages on full history before slicing so short ranges keep long MAs.
         averages = calculate_moving_averages(
-            df_ticker_details["Close"], mode=self.ma_mode, windows=SMA_WINDOWS
+            df_ticker_details["Close"],
+            mode=self.view_state.ma_mode,
+            windows=SMA_WINDOWS,
         )
-        if self.details_days is None:
+        if self.view_state.details_days is None:
             df_filtered = df_ticker_details
         else:
             max_date = df_ticker_details.index.max()
-            start_date = max_date - pd.Timedelta(days=self.details_days)
+            start_date = max_date - pd.Timedelta(days=self.view_state.details_days)
             df_filtered = df_ticker_details[df_ticker_details.index >= start_date]
-        cost = self.portfolio.get_position_cost(self.selected_ticker)
+        cost = self.portfolio.get_position_cost(self.view_state.selected_ticker)
         avg_price = (
             cost["average_price"]
             if cost["shares"] > SHARE_TOLERANCE and cost["average_price"] > 0
@@ -946,7 +1211,9 @@ class Dashboard:
         )
         ticker_transactions = (
             self.portfolio.transactions[
-                self.portfolio.transactions["ticker"].eq(self.selected_ticker)
+                self.portfolio.transactions["ticker"].eq(
+                    self.view_state.selected_ticker
+                )
             ]
             if not self.portfolio.transactions.empty
             else pd.DataFrame()
@@ -1053,6 +1320,7 @@ class Dashboard:
                 e.args.get("data") if isinstance(e.args, dict) else None
             ),
         )
+        self._attach_grid_persistence(grid, "transactions")
         with ui.row().classes("w-full justify-end gap-2 mt-2"):
             ui.button(
                 "Edytuj", on_click=lambda: self._open_edit_transaction_dialog(grid)
@@ -1149,6 +1417,7 @@ class Dashboard:
                             .props("outlined")
                             .classes("bg-slate-800")
                         )
+                        self._new_tx_ticker_input = ticker_input
                     shares_container = ui.column().classes("gap-4")
                     with shares_container:
                         shares_input = (
@@ -1224,7 +1493,7 @@ class Dashboard:
     def build_main_chart_days_controls(self):
         with ui.row().classes("w-auto gap-1 flex-wrap items-center"):
             for days, label in CHART_RANGE_OPTIONS:
-                is_active = self.main_days == days
+                is_active = self.view_state.main_days == days
                 ui.button(
                     label,
                     on_click=lambda d=days: self._handle_main_chart_days_selection(d),
@@ -1235,7 +1504,7 @@ class Dashboard:
     def build_details_chart_days_controls(self):
         with ui.row().classes("w-auto gap-1 flex-wrap items-center"):
             for days, label in CHART_RANGE_OPTIONS:
-                is_active = self.details_days == days
+                is_active = self.view_state.details_days == days
                 button = ui.button(
                     label,
                     on_click=lambda d=days: self._handle_details_chart_days_selection(
@@ -1249,7 +1518,7 @@ class Dashboard:
     def build_ma_mode_controls(self):
         with ui.row().classes("w-auto gap-1 items-center"):
             for mode in ("SMA", "EMA"):
-                is_active = self.ma_mode == mode
+                is_active = self.view_state.ma_mode == mode
                 ui.button(
                     mode,
                     on_click=lambda m=mode: self._handle_ma_mode_selection(m),
@@ -1260,7 +1529,7 @@ class Dashboard:
     def build_chart_mode_controls(self):
         with ui.row().classes("w-auto gap-1 flex-wrap items-center"):
             for mode, label in PORTFOLIO_CHART_MODES:
-                is_active = self.chart_mode == mode
+                is_active = self.view_state.chart_mode == mode
                 ui.button(
                     label,
                     on_click=lambda m=mode: self._handle_chart_mode_selection(m),
@@ -1269,11 +1538,27 @@ class Dashboard:
 
     ### ---Helper methods--- ###
 
-    def _handle_portfolio_switch(self, portfolio_id):
-        if portfolio_id is None or int(portfolio_id) == self.active_portfolio_id:
+    def _handle_tab_change(self, tab_key):
+        if tab_key in VALID_TABS:
+            self.view_state.active_tab = tab_key
+            self._persist_view_state()
+
+    def _set_active_tab(self, tab_key):
+        if tab_key not in VALID_TABS:
             return
-        self.active_portfolio_id = int(portfolio_id)
-        self.selected_ticker = None
+        self.view_state.active_tab = tab_key
+        self._persist_view_state()
+        if self.tabs is not None:
+            self.tabs.set_value(tab_key)
+
+    def _handle_portfolio_switch(self, portfolio_id):
+        if (
+            portfolio_id is None
+            or int(portfolio_id) == self.view_state.active_portfolio_id
+        ):
+            return
+        self.view_state.active_portfolio_id = int(portfolio_id)
+        self.view_state.selected_ticker = None
         self._update_state()
         self._start_market_refresh()
 
@@ -1289,8 +1574,8 @@ class Dashboard:
                     ui.notify(f"Nie utworzono portfela: {ex}", color="red")
                     return
                 dialog.close()
-                self.active_portfolio_id = portfolio_id
-                self.selected_ticker = None
+                self.view_state.active_portfolio_id = portfolio_id
+                self.view_state.selected_ticker = None
                 self._update_state()
                 self._start_market_refresh()
                 ui.notify("Portfel został utworzony.", color="green")
@@ -1301,7 +1586,7 @@ class Dashboard:
         dialog.open()
 
     def _open_rename_portfolio_dialog(self):
-        if self.active_portfolio_id is None:
+        if self.view_state.active_portfolio_id is None:
             return
         with ui.dialog() as dialog, card("w-full sm:w-96 max-w-[calc(100vw-2rem)]"):
             section_title("Zmień nazwę portfela")
@@ -1311,7 +1596,9 @@ class Dashboard:
 
             def rename():
                 try:
-                    rename_portfolio(self.active_portfolio_id, name_input.value)
+                    rename_portfolio(
+                        self.view_state.active_portfolio_id, name_input.value
+                    )
                 except Exception as ex:
                     ui.notify(f"Nie zmieniono nazwy: {ex}", color="red")
                     return
@@ -1325,9 +1612,9 @@ class Dashboard:
         dialog.open()
 
     def _open_delete_portfolio_dialog(self):
-        if self.active_portfolio_id is None:
+        if self.view_state.active_portfolio_id is None:
             return
-        portfolio_id = self.active_portfolio_id
+        portfolio_id = self.view_state.active_portfolio_id
         name = self.active_portfolio_name
         count = count_portfolio_transactions(portfolio_id)
         with ui.dialog() as dialog, card("w-full sm:w-96 max-w-[calc(100vw-2rem)]"):
@@ -1348,8 +1635,8 @@ class Dashboard:
                 if remaining.empty:
                     ui.navigate.reload()
                     return
-                self.active_portfolio_id = int(remaining.iloc[0]["id"])
-                self.selected_ticker = None
+                self.view_state.active_portfolio_id = int(remaining.iloc[0]["id"])
+                self.view_state.selected_ticker = None
                 self._update_state()
                 self._start_market_refresh()
                 ui.notify("Portfel został usunięty.", color="green")
@@ -1364,36 +1651,40 @@ class Dashboard:
         dialog.open()
 
     def _handle_main_chart_days_selection(self, days):
-        self.main_days = days
+        self.view_state.main_days = days
+        self._persist_view_state()
         self.build_main_chart_days_controls.refresh()
         self.build_main_chart.refresh()
 
     def _handle_details_chart_days_selection(self, days):
-        self.details_days = days
+        self.view_state.details_days = days
+        self._persist_view_state()
         self.build_details_chart_days_controls.refresh()
         self.build_ticker_details_chart.refresh()
 
     def _handle_ma_mode_selection(self, mode):
-        self.ma_mode = mode
+        self.view_state.ma_mode = mode
+        self._persist_view_state()
         self.build_ma_mode_controls.refresh()
         self.build_ticker_details_chart.refresh()
 
     def _handle_chart_mode_selection(self, mode):
-        self.chart_mode = mode
+        self.view_state.chart_mode = mode
+        self._persist_view_state()
         self.build_chart_mode_controls.refresh()
         self.build_main_chart.refresh()
 
     def _handle_return_year_change(self, year):
         if year is None:
             return
-        self.selected_return_year = int(year)
+        self.view_state.selected_return_year = int(year)
+        self._persist_view_state()
         self.build_kpi_cards.refresh()
 
     async def _open_ticker_details(self, ticker):
-        self.selected_ticker = ticker
+        self.view_state.selected_ticker = ticker
         self.build_ticker_selection_controls.refresh()
-        if self.tabs is not None and self.tab_details is not None:
-            self.tabs.set_value(self.tab_details)
+        self._set_active_tab(TAB_DETAILS)
         await self._handle_ticker_selection(ticker)
 
     async def _handle_position_click(self, event):
@@ -1408,13 +1699,67 @@ class Dashboard:
             return
         await self._open_ticker_details(ticker)
 
+    async def _handle_ticker_search_select(self, ticker):
+        if not ticker or ticker not in self.portfolio.tickers:
+            return
+        if self._ticker_search_select is not None:
+            self._ticker_search_select.set_value(None)
+        await self._open_ticker_details(ticker)
+
+    async def _handle_keyboard_shortcut(self, event):
+        key_name = getattr(event.key, "name", "")
+        action = resolve_keyboard_shortcut(
+            key_name,
+            ctrl=bool(event.modifiers.ctrl),
+            meta=bool(event.modifiers.meta),
+            alt=bool(event.modifiers.alt),
+            is_keydown=bool(event.action.keydown),
+            blocked_by_ui=False,
+        )
+        if action is None:
+            return
+        blocked = bool(
+            await ui.run_javascript(
+                "Boolean(document.querySelector('.q-dialog') || "
+                "document.activeElement?.closest("
+                "'input, textarea, select, [contenteditable=\"true\"], .q-dialog'))"
+            )
+        )
+        action = resolve_keyboard_shortcut(
+            key_name,
+            ctrl=bool(event.modifiers.ctrl),
+            meta=bool(event.modifiers.meta),
+            alt=bool(event.modifiers.alt),
+            is_keydown=bool(event.action.keydown),
+            blocked_by_ui=blocked,
+        )
+        if action is None:
+            return
+        if action == "tab_general":
+            self._set_active_tab(TAB_GENERAL)
+        elif action == "tab_details":
+            self._set_active_tab(TAB_DETAILS)
+        elif action == "tab_data":
+            self._set_active_tab(TAB_DATA)
+        elif action == "refresh":
+            await self._handle_refresh()
+        elif action == "new_transaction":
+            self._set_active_tab(TAB_DATA)
+            if self._new_tx_ticker_input is not None:
+                self._new_tx_ticker_input.run_method("focus")
+        elif action == "focus_search":
+            if self._ticker_search_select is not None:
+                self._ticker_search_select.run_method("focus")
+                self._ticker_search_select.run_method("showPopup")
+
     async def _handle_ticker_selection(self, ticker):
-        self.selected_ticker = ticker
+        self.view_state.selected_ticker = ticker
+        self._persist_view_state()
         portfolio = self.portfolio
         self.build_ticker_details_chart.refresh()
         self.build_transactions_table.refresh()
         await asyncio.to_thread(portfolio.refresh_ticker_history_ohlc, ticker)
-        if portfolio is not self.portfolio or self.selected_ticker != ticker:
+        if portfolio is not self.portfolio or self.view_state.selected_ticker != ticker:
             return
         self.build_ticker_details_chart.refresh()
         self.build_app_header.refresh()
@@ -1432,10 +1777,10 @@ class Dashboard:
                 await asyncio.to_thread(portfolio.refresh_market_data)
                 if portfolio is not self.portfolio:
                     continue
-                if self.selected_ticker:
+                if self.view_state.selected_ticker:
                     await asyncio.to_thread(
                         portfolio.refresh_ticker_history_ohlc,
-                        self.selected_ticker,
+                        self.view_state.selected_ticker,
                     )
                 if portfolio is self.portfolio:
                     break
@@ -1455,7 +1800,7 @@ class Dashboard:
             )
 
     def _download_transaction_export(self, file_format):
-        if self.active_portfolio_id is None:
+        if self.view_state.active_portfolio_id is None:
             ui.notify("Najpierw załóż portfel.", color="orange")
             return
         safe_name = "".join(
@@ -1465,13 +1810,13 @@ class Dashboard:
         try:
             if file_format == "csv":
                 ui.download(
-                    export_transactions_csv(self.active_portfolio_id),
+                    export_transactions_csv(self.view_state.active_portfolio_id),
                     filename=f"stockflow-{safe_name}.csv",
                     media_type="text/csv;charset=utf-8",
                 )
             elif file_format == "json":
                 ui.download(
-                    export_transactions_json(self.active_portfolio_id),
+                    export_transactions_json(self.view_state.active_portfolio_id),
                     filename=f"stockflow-{safe_name}.json",
                     media_type="application/json;charset=utf-8",
                 )
@@ -1497,7 +1842,7 @@ class Dashboard:
                 type_input, ticker_input, shares_input, commission_input
             )
         )
-        if self.active_portfolio_id is None:
+        if self.view_state.active_portfolio_id is None:
             ui.notify("Najpierw załóż portfel.", color="orange")
             return
         try:
@@ -1509,7 +1854,7 @@ class Dashboard:
                 price_input,
                 currency_input,
                 commission_input,
-                portfolio_id=self.active_portfolio_id,
+                portfolio_id=self.view_state.active_portfolio_id,
             )
         except Exception as ex:
             ui.notify(f"Nie dodano transakcji: {ex}", color="red", duration=10.0)
@@ -1713,7 +2058,7 @@ class Dashboard:
                     df[col] = default_val
             if "date" in df.columns:
                 df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-            add_transactions_df(df, self.active_portfolio_id)
+            add_transactions_df(df, self.view_state.active_portfolio_id)
         except Exception as ex:
             ui.notify(
                 f"Błąd podczas wczytywania pliku: {ex}", color="red", duration=10.0
@@ -1735,10 +2080,15 @@ class Dashboard:
 
     def build(self):
         ui.add_head_html("<style>.q-field__native { justify-content: center; }</style>")
+        ui.keyboard(
+            on_key=self._handle_keyboard_shortcut,
+            repeating=False,
+            ignore=("input", "select", "textarea"),
+        )
         ui.timer(0.1, self._start_market_refresh, once=True)
         self.build_app_header()
 
-        if self.active_portfolio_id is None:
+        if self.view_state.active_portfolio_id is None:
             with card("w-full sm:w-96 max-w-full"):
                 section_title("Załóż pierwszy portfel")
                 ui.label(
@@ -1759,14 +2109,17 @@ class Dashboard:
             return
 
         with ui.tabs().classes("w-full") as tabs:
-            tab_general = ui.tab("Ogólne")
-            tab_details = ui.tab("Szczegóły")
-            tab_data_settings = ui.tab("Dane i Ustawienia")
+            ui.tab(TAB_GENERAL, label="Ogólne")
+            ui.tab(TAB_DETAILS, label="Szczegóły")
+            ui.tab(TAB_DATA, label="Dane i Ustawienia")
         self.tabs = tabs
-        self.tab_details = tab_details
 
-        with ui.tab_panels(tabs, value=tab_general).classes("w-full bg-transparent"):
-            with ui.tab_panel(tab_general):
+        with ui.tab_panels(
+            tabs,
+            value=self.view_state.active_tab,
+            on_change=lambda e: self._handle_tab_change(e.value),
+        ).classes("w-full bg-transparent"):
+            with ui.tab_panel(TAB_GENERAL):
                 with ui.row().classes(
                     "w-full flex-col xl:flex-row xl:flex-nowrap gap-4 items-start"
                 ):
@@ -1782,7 +2135,7 @@ class Dashboard:
                     self.build_main_chart_days_controls()
                 self.build_main_chart()
 
-            with ui.tab_panel(tab_details):
+            with ui.tab_panel(TAB_DETAILS):
                 with ui.row().classes(
                     "w-full items-center justify-between gap-3 flex-wrap mb-3"
                 ):
@@ -1794,7 +2147,7 @@ class Dashboard:
                 with ui.row().classes("w-full flex-wrap gap-4"):
                     self.build_best_worst_transactions()
 
-            with ui.tab_panel(tab_data_settings):
+            with ui.tab_panel(TAB_DATA):
                 with ui.row().classes("w-full flex-wrap gap-4 items-start"):
                     self.build_insert_transaction_form()
                     self.build_csv_upload_form()
@@ -1804,8 +2157,20 @@ class Dashboard:
                     self.build_transactions_table()
 
 
-if __name__ in {"__main__", "__mp_main__"}:
+def main_page():
     init_db()
     dashboard = Dashboard()
     dashboard.build()
-    ui.run(title="StockFlow", port=8001, dark=True, reload=False, host="0.0.0.0")
+
+
+if __name__ in {"__main__", "__mp_main__"}:
+    init_db()
+    ui.run(
+        root=main_page,
+        title="StockFlow",
+        port=8001,
+        dark=True,
+        reload=False,
+        host="0.0.0.0",
+        storage_secret=STORAGE_SECRET,
+    )

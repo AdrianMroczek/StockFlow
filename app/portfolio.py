@@ -706,7 +706,7 @@ class Portfolio:
             return None, None
         current_price = float(series.iloc[-1])
         # Use weekday closes when available so weekend forward-fills do not mask Friday's move.
-        reference = series[series.index.dayofweek < 5]
+        reference = series[series.index.day_of_week < 5]
         if len(reference) < 2:
             reference = series
         if len(reference) < 2:
