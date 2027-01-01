@@ -1,5 +1,4 @@
 pandas==3.0.5
-plotly==6.9.0
 yfinance==1.5.2
 duckdb==1.5.5
 nicegui==4.2.0

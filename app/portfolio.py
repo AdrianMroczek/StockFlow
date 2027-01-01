@@ -48,6 +48,106 @@ MARKET_CACHE_FILE = BASE_DIR / "data" / "market_cache.json"
 LOGGER = logging.getLogger(__name__)
 
 
+def get_available_return_years(history_df):
+    if history_df is None or history_df.empty:
+        return []
+    dates = pd.to_datetime(history_df["date"], errors="coerce")
+    values = pd.to_numeric(history_df["portfolio_value"], errors="coerce")
+    valid_years = dates.loc[values.notna() & dates.notna()].dt.year.unique().tolist()
+    return sorted((int(year) for year in valid_years), reverse=True)
+
+
+def calculate_year_return(history_df, transactions_df, year, current_year=None):
+    if history_df is None or history_df.empty:
+        return None
+    year = int(year)
+    if current_year is None:
+        current_year = int(pd.Timestamp.today().year)
+    else:
+        current_year = int(current_year)
+
+    history = history_df.copy()
+    history["date"] = pd.to_datetime(history["date"], errors="coerce").dt.normalize()
+    history["portfolio_value"] = pd.to_numeric(
+        history["portfolio_value"], errors="coerce"
+    )
+    history = history.dropna(subset=["date"]).sort_values(by="date")
+    if history.empty:
+        return None
+
+    year_start = pd.Timestamp(year=year, month=1, day=1)
+    year_end = pd.Timestamp(year=year, month=12, day=31)
+    year_history = history[
+        (history["date"] >= year_start) & (history["date"] <= year_end)
+    ]
+    if year_history.empty:
+        return None
+
+    prior_history = history[history["date"] < year_start]
+    if prior_history.empty:
+        is_partial_start_year = True
+        starting_capital = 0.0
+        period_start = pd.Timestamp(year_history["date"].min())
+    else:
+        is_partial_start_year = False
+        prior_valid = prior_history[prior_history["portfolio_value"].notna()]
+        starting_capital = (
+            float(prior_valid.iloc[-1]["portfolio_value"])
+            if not prior_valid.empty
+            else float("nan")
+        )
+        period_start = year_start
+
+    deposits = 0.0
+    withdrawals = 0.0
+    if transactions_df is not None and not transactions_df.empty:
+        tx = transactions_df.copy()
+        tx["date"] = pd.to_datetime(tx["date"], errors="coerce").dt.normalize()
+        tx_year = tx[(tx["date"] >= year_start) & (tx["date"] <= year_end)]
+        tx_types = tx_year["type"].fillna("").astype(str).str.strip().str.upper()
+        tx_prices = pd.to_numeric(tx_year["price"], errors="coerce").fillna(0.0)
+        deposits = float(tx_prices.loc[tx_types.eq(DEPOSIT)].sum())
+        withdrawals = float(tx_prices.loc[tx_types.eq(WITHDRAW)].sum())
+
+    valid_year = year_history[year_history["portfolio_value"].notna()]
+    ending_value = (
+        float(valid_year.iloc[-1]["portfolio_value"])
+        if not valid_year.empty
+        else float("nan")
+    )
+
+    if pd.isna(starting_capital):
+        year_capital = float("nan")
+        year_profit = float("nan")
+        year_return_pct = float("nan")
+    else:
+        year_capital = starting_capital + deposits - withdrawals
+        if pd.isna(ending_value):
+            year_profit = float("nan")
+            year_return_pct = float("nan")
+        else:
+            year_profit = ending_value - year_capital
+            year_return_pct = (
+                (year_profit / year_capital * 100) if year_capital > 0 else float("nan")
+            )
+
+    is_ytd = year >= current_year
+    return {
+        "year": year,
+        "title": f"Zwrot YTD {year}" if is_ytd else f"Zwrot {year}",
+        "is_ytd": is_ytd,
+        "is_partial_start_year": is_partial_start_year,
+        "period_start": period_start.strftime("%Y-%m-%d"),
+        "starting_capital": starting_capital,
+        "deposits": deposits,
+        "withdrawals": withdrawals,
+        "year_capital": year_capital,
+        "ending_value": ending_value,
+        "profit": year_profit,
+        "return_pct": year_return_pct,
+    }
+
+
 class MarketDataError(RuntimeError):
     pass
 
@@ -453,7 +553,8 @@ class Portfolio:
             required = ["Open", "High", "Low", "Close"]
             if not set(required).issubset(frame.columns):
                 raise ValueError("brak wymaganych kolumn OHLC")
-            frame = frame[required].apply(pd.to_numeric, errors="coerce").copy()
+            columns = [*required, "Volume"] if "Volume" in frame.columns else required
+            frame = frame[columns].apply(pd.to_numeric, errors="coerce").copy()
             return frame.dropna(subset=required, how="all")
         except (KeyError, TypeError, ValueError) as ex:
             self._record_market_error(f"{ticker} (cache OHLC)", ex)
@@ -473,7 +574,10 @@ class Portfolio:
             ohlc_data.index = (
                 pd.to_datetime(ohlc_data.index).tz_localize(None).normalize()
             )
-            ohlc_data = ohlc_data[required].apply(pd.to_numeric, errors="coerce").copy()
+            columns = (
+                [*required, "Volume"] if "Volume" in ohlc_data.columns else required
+            )
+            ohlc_data = ohlc_data[columns].apply(pd.to_numeric, errors="coerce").copy()
             close = ohlc_data["Close"].ffill().bfill()
             ohlc_data = ohlc_data.assign(
                 Close=close,
@@ -485,7 +589,13 @@ class Portfolio:
             if ohlc_data.empty:
                 raise MarketDataError("dostawca zwrócił pusty zestaw OHLC")
             records = [
-                {"date": index.strftime("%Y-%m-%d"), **row.to_dict()}
+                {
+                    "date": index.strftime("%Y-%m-%d"),
+                    **{
+                        column: None if pd.isna(value) else float(value)
+                        for column, value in row.items()
+                    },
+                }
                 for index, row in ohlc_data.iterrows()
             ]
             self._market_cache.setdefault("ohlc", {})[ticker] = records
