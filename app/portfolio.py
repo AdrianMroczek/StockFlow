@@ -20,6 +20,7 @@ from constants import (
 )
 from database import get_all_transactions, list_portfolios
 from transaction_rules import (
+    BUY,
     DEPOSIT,
     SECURITY_OPERATION_TYPES,
     WITHDRAW,
@@ -28,6 +29,20 @@ from transaction_rules import (
     validate_no_oversell,
 )
 
+POSITION_COLUMNS = [
+    "ticker",
+    "shares",
+    "average_price",
+    "current_price",
+    "value",
+    "weight_pct",
+    "profit_loss",
+    "profit_loss_pct",
+    "daily_change_pct",
+    "is_cash",
+    "missing_price",
+]
+CASH_LABEL = "Gotówka"
 BASE_DIR = Path(__file__).parent.parent
 MARKET_CACHE_FILE = BASE_DIR / "data" / "market_cache.json"
 LOGGER = logging.getLogger(__name__)
@@ -334,33 +349,83 @@ class Portfolio:
         )
         return sold_tickers
 
-    def _get_average_buy_price(self, ticker):
-        buys = self.transactions[
+    def _calculate_position_ledger(self, ticker):
+        if self.transactions.empty:
+            return {
+                "shares": 0.0,
+                "total_cost": 0.0,
+                "average_price": 0.0,
+                "realized_profit_loss": 0.0,
+            }
+
+        ticker_transactions = self.transactions[
             (self.transactions["ticker"] == ticker)
-            & (self.transactions["type"] == "BUY")
-        ]
-        if not buys.empty:
-            total_cost = (buys["shares"] * buys["price"]).sum() + buys[
-                "commission"
-            ].sum()
-            total_shares = buys["shares"].sum()
-            return total_cost / total_shares if total_shares > 0 else 0.0
-        return 0.0
+            & self.transactions["type"].isin(SECURITY_OPERATION_TYPES)
+        ].sort_values(by="date", kind="stable")
+
+        shares = 0.0
+        total_cost = 0.0
+        realized_profit_loss = 0.0
+
+        for _, daily_transactions in ticker_transactions.groupby("date", sort=True):
+            # Preserve entry order within the day unless a SELL precedes its covering BUY.
+            ordered_rows = list(daily_transactions.itertuples(index=False))
+            running_shares = shares
+            needs_buys_first = False
+            for row in ordered_rows:
+                running_shares += (
+                    float(row.shares) if row.type == BUY else -float(row.shares)
+                )
+                if running_shares < -SHARE_TOLERANCE:
+                    needs_buys_first = True
+                    break
+            if needs_buys_first:
+                ordered_rows = sorted(
+                    ordered_rows, key=lambda row: 0 if row.type == BUY else 1
+                )
+
+            for row in ordered_rows:
+                qty = float(row.shares)
+                price = float(row.price)
+                commission = float(row.commission)
+                if row.type == BUY:
+                    shares += qty
+                    total_cost += qty * price + commission
+                else:
+                    average_price = (
+                        total_cost / shares if shares > SHARE_TOLERANCE else 0.0
+                    )
+                    proceeds = qty * price - commission
+                    if qty >= shares - SHARE_TOLERANCE:
+                        cost_removed = total_cost
+                        shares = 0.0
+                        total_cost = 0.0
+                    else:
+                        cost_removed = qty * average_price
+                        shares -= qty
+                        total_cost = max(total_cost - cost_removed, 0.0)
+                    realized_profit_loss += proceeds - cost_removed
+
+        average_price = total_cost / shares if shares > SHARE_TOLERANCE else 0.0
+        return {
+            "shares": shares,
+            "total_cost": total_cost,
+            "average_price": average_price,
+            "realized_profit_loss": realized_profit_loss,
+        }
+
+    def get_position_cost(self, ticker):
+        ledger = self._calculate_position_ledger(ticker)
+        return {
+            "shares": ledger["shares"],
+            "total_cost": ledger["total_cost"],
+            "average_price": ledger["average_price"],
+        }
 
     def _get_profit_loss(self, ticker):
         if ticker not in self.tickers:
             raise ValueError(f"Ticker '{ticker}' not found in the portfolio.")
-        avg_buy_price = self._get_average_buy_price(ticker)
-        sells = self.transactions[
-            (self.transactions["ticker"] == ticker)
-            & (self.transactions["type"] == "SELL")
-        ]
-        net_profit_loss = 0
-        for _, sell_row in sells.iterrows():
-            sell_value = sell_row["shares"] * sell_row["price"] - sell_row["commission"]
-            sold_shares = sell_row["shares"]
-            net_profit_loss += sell_value - (sold_shares * avg_buy_price)
-        return net_profit_loss
+        return self._calculate_position_ledger(ticker)["realized_profit_loss"]
 
     def get_trades_profit_loss_ranking(self):
         closed_trades = self._get_sold_tickers()
@@ -521,6 +586,122 @@ class Portfolio:
                 "available_funds": available_funds,
             }
         ).reset_index(drop=True)
+
+    def _get_latest_price_and_daily_change(self, ticker):
+        if ticker not in self.prices.columns:
+            return None, None
+        series = pd.to_numeric(self.prices[ticker], errors="coerce").dropna()
+        series = series[series > 0]
+        if series.empty:
+            return None, None
+        current_price = float(series.iloc[-1])
+        # Use weekday closes when available so weekend forward-fills do not mask Friday's move.
+        reference = series[series.index.dayofweek < 5]
+        if len(reference) < 2:
+            reference = series
+        if len(reference) < 2:
+            return current_price, None
+        previous_price = float(reference.iloc[-2])
+        daily_change_pct = (
+            (current_price - previous_price) / previous_price * 100
+            if previous_price > 0
+            else None
+        )
+        return current_price, daily_change_pct
+
+    def get_positions(self):
+        rows = []
+        nan = float("nan")
+
+        for ticker in self.tickers:
+            cost = self.get_position_cost(ticker)
+            shares = cost["shares"]
+            if shares <= SHARE_TOLERANCE:
+                continue
+            average_price = cost["average_price"]
+            total_cost = cost["total_cost"]
+            current_price, daily_change_pct = self._get_latest_price_and_daily_change(
+                ticker
+            )
+            if current_price is None:
+                rows.append(
+                    {
+                        "ticker": ticker,
+                        "shares": shares,
+                        "average_price": average_price,
+                        "current_price": nan,
+                        "value": nan,
+                        "weight_pct": nan,
+                        "profit_loss": nan,
+                        "profit_loss_pct": nan,
+                        "daily_change_pct": nan,
+                        "is_cash": False,
+                        "missing_price": True,
+                    }
+                )
+                continue
+
+            value = shares * current_price
+            profit_loss = value - total_cost
+            profit_loss_pct = (
+                (profit_loss / total_cost) * 100 if total_cost > 0 else nan
+            )
+            rows.append(
+                {
+                    "ticker": ticker,
+                    "shares": shares,
+                    "average_price": average_price,
+                    "current_price": current_price,
+                    "value": value,
+                    "weight_pct": nan,
+                    "profit_loss": profit_loss,
+                    "profit_loss_pct": profit_loss_pct,
+                    "daily_change_pct": (
+                        daily_change_pct if daily_change_pct is not None else nan
+                    ),
+                    "is_cash": False,
+                    "missing_price": False,
+                }
+            )
+
+        cash_history = self._get_free_cash_history()
+        available_funds = (
+            float(cash_history.iloc[-1]) if not cash_history.empty else 0.0
+        )
+        if available_funds > 0:
+            rows.append(
+                {
+                    "ticker": CASH_LABEL,
+                    "shares": nan,
+                    "average_price": nan,
+                    "current_price": nan,
+                    "value": available_funds,
+                    "weight_pct": nan,
+                    "profit_loss": nan,
+                    "profit_loss_pct": nan,
+                    "daily_change_pct": nan,
+                    "is_cash": True,
+                    "missing_price": False,
+                }
+            )
+
+        if not rows:
+            return pd.DataFrame(columns=POSITION_COLUMNS)
+
+        positions = pd.DataFrame(rows, columns=POSITION_COLUMNS)
+        total_value = float(positions["value"].sum(min_count=1))
+        if not pd.isna(total_value) and total_value > 0:
+            priced_mask = positions["value"].notna()
+            positions.loc[priced_mask, "weight_pct"] = (
+                positions.loc[priced_mask, "value"] / total_value * 100
+            )
+
+        positions = positions.sort_values(
+            by=["is_cash", "missing_price", "value", "ticker"],
+            ascending=[True, True, False, True],
+            na_position="last",
+        ).reset_index(drop=True)
+        return positions
 
     def get_current_composition(self):
         latest_prices = (

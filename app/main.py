@@ -41,6 +41,28 @@ MUTED_TEXT_CLASSES = "text-gray-400"
 SELECT_CLASSES = "w-32 bg-slate-700 text-white"
 POSITIVE_CLASSES = "text-green-400"
 NEGATIVE_CLASSES = "text-red-400"
+MONEY_FORMATTER = (
+    "(params) => params.value == null ? '' : "
+    "`${Number(params.value).toLocaleString('pl-PL', "
+    "{ minimumFractionDigits: 2, maximumFractionDigits: 2 })} PLN`"
+)
+SIGNED_MONEY_FORMATTER = (
+    "(params) => { if (params.value == null) return ''; "
+    "const raw = Number(params.value); "
+    "const v = Math.abs(raw) < 0.005 ? 0 : raw; "
+    "const sign = v > 0 ? '+' : ''; "
+    "return `${sign}${v.toLocaleString('pl-PL', "
+    "{ minimumFractionDigits: 2, maximumFractionDigits: 2 })} PLN`; }"
+)
+SHARES_FORMATTER = (
+    "(params) => params.value == null ? '' : "
+    "Number(params.value).toLocaleString('pl-PL', "
+    "{ minimumFractionDigits: 0, maximumFractionDigits: 6 })"
+)
+PNL_CLASS_RULES = {
+    POSITIVE_CLASSES: "x != null && Number(x) >= 0.005",
+    NEGATIVE_CLASSES: "x != null && Number(x) <= -0.005",
+}
 
 
 @contextmanager
@@ -57,6 +79,124 @@ def kpi_card(label, value, value_classes="text-2xl font-bold"):
 
 def section_title(text, classes="text-lg font-bold mb-2"):
     ui.label(text).classes(classes)
+
+
+def _to_grid_number(value):
+    return None if pd.isna(value) else float(value)
+
+
+def build_positions_grid_data(positions):
+    if positions is None or positions.empty:
+        return [], []
+
+    rows = []
+    for record in positions.to_dict("records"):
+        rows.append(
+            {
+                "ticker": str(record["ticker"]),
+                "shares": _to_grid_number(record["shares"]),
+                "average_price": _to_grid_number(record["average_price"]),
+                "current_price": _to_grid_number(record["current_price"]),
+                "value": _to_grid_number(record["value"]),
+                "weight_pct": _to_grid_number(record["weight_pct"]),
+                "profit_loss": _to_grid_number(record["profit_loss"]),
+                "profit_loss_pct": _to_grid_number(record["profit_loss_pct"]),
+                "daily_change_pct": _to_grid_number(record["daily_change_pct"]),
+                "is_cash": bool(record["is_cash"]),
+                "missing_price": bool(record["missing_price"]),
+                "is_summary": False,
+            }
+        )
+
+    security_rows = positions[~positions["is_cash"].astype(bool)]
+    summary_row = {
+        "ticker": "Suma",
+        "shares": None,
+        "average_price": None,
+        "current_price": None,
+        "value": _to_grid_number(positions["value"].sum(min_count=1)),
+        "weight_pct": _to_grid_number(positions["weight_pct"].sum(min_count=1)),
+        "profit_loss": _to_grid_number(security_rows["profit_loss"].sum(min_count=1)),
+        "profit_loss_pct": None,
+        "daily_change_pct": None,
+        "is_cash": False,
+        "missing_price": False,
+        "is_summary": True,
+    }
+    return rows, [summary_row]
+
+
+def extract_clickable_position_ticker(event_args, valid_tickers):
+    if not isinstance(event_args, dict):
+        return None
+    if event_args.get("rowPinned"):
+        return None
+    data = event_args.get("data")
+    if not isinstance(data, dict):
+        return None
+    if data.get("is_cash") or data.get("is_summary"):
+        return None
+    ticker = data.get("ticker")
+    if not ticker or ticker not in valid_tickers:
+        return None
+    return str(ticker)
+
+
+def build_transactions_grid_rows(transactions):
+    if transactions is None or transactions.empty:
+        return []
+
+    rows = []
+    for record in transactions.to_dict("records"):
+        operation_type = str(record["type"])
+        shares = 0.0 if pd.isna(record["shares"]) else float(record["shares"])
+        price = 0.0 if pd.isna(record["price"]) else float(record["price"])
+        commission = (
+            0.0 if pd.isna(record["commission"]) else float(record["commission"])
+        )
+        value = shares * price if operation_type in SECURITY_OPERATION_TYPES else price
+        currency = (
+            str(record["currency"])
+            if pd.notna(record.get("currency"))
+            else DEFAULT_CURRENCY
+        )
+        rows.append(
+            {
+                "id": int(record["id"]),
+                "date": pd.Timestamp(record["date"]).strftime("%Y-%m-%d"),
+                "type": operation_type,
+                "ticker": str(record["ticker"]),
+                "shares": shares,
+                "price": price,
+                "commission": commission,
+                "currency": currency,
+                "value": value,
+            }
+        )
+    return rows
+
+
+def build_ranking_grid_rows(ranking, ascending=False):
+    if ranking is None or ranking.empty:
+        return []
+    sorted_ranking = ranking.sort_values(by="profit_loss", ascending=ascending)
+    return [
+        {
+            "ticker": str(record["ticker"]),
+            "profit_loss": float(record["profit_loss"]),
+        }
+        for record in sorted_ranking.to_dict("records")
+    ]
+
+
+def split_ranking_grid_rows(ranking):
+    if ranking is None or ranking.empty:
+        return [], []
+    best = ranking[ranking["profit_loss"] >= 0]
+    worst = ranking[ranking["profit_loss"] < 0]
+    return build_ranking_grid_rows(best, ascending=False), build_ranking_grid_rows(
+        worst, ascending=True
+    )
 
 
 def filter_transactions(
@@ -111,10 +251,8 @@ class Dashboard:
         self.main_days = DEFAULT_CHART_DAYS
         self.details_days = DEFAULT_CHART_DAYS
         self.chart_mode = "all"
-        self.transaction_filter_start = None
-        self.transaction_filter_end = None
-        self.transaction_filter_ticker = ""
-        self.transaction_filter_type = "ALL"
+        self.tabs = None
+        self.tab_details = None
         self.portfolios = list_portfolios()
         self.active_portfolio_id = (
             int(self.portfolios.iloc[0]["id"]) if not self.portfolios.empty else None
@@ -131,6 +269,7 @@ class Dashboard:
     def _apply_portfolio_state(self):
         self.df_history = self.portfolio.get_portfolio_history()
         self.composition = self.portfolio.get_current_composition()
+        self.positions = self.portfolio.get_positions()
         self.latest = (
             self.df_history.iloc[-1]
             if not self.df_history.empty
@@ -176,6 +315,7 @@ class Dashboard:
         if refresh_ui:
             self.build_app_header.refresh()
             self.build_kpi_cards.refresh()
+            self.build_positions_table.refresh()
             self.build_pie_chart.refresh()
             self.build_main_chart.refresh()
             self.build_app_header.refresh()
@@ -304,6 +444,132 @@ class Dashboard:
             kpi_card(
                 "Dostępne Środki", self._format_money(self.latest["available_funds"])
             )
+
+    @ui.refreshable
+    def build_positions_table(self):
+        rows, pinned_bottom_rows = build_positions_grid_data(self.positions)
+        price_formatter = (
+            "(params) => { "
+            "if (params.data && params.data.missing_price) return 'Brak kursu'; "
+            "if (params.value == null) return ''; "
+            "return `${Number(params.value).toLocaleString('pl-PL', "
+            "{ minimumFractionDigits: 2, maximumFractionDigits: 2 })} PLN`; }"
+        )
+        pct_formatter = (
+            "(params) => params.value == null ? '' : "
+            "`${Number(params.value).toLocaleString('pl-PL', "
+            "{ minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`"
+        )
+        signed_pct_formatter = (
+            "(params) => { if (params.value == null) return ''; "
+            "const raw = Number(params.value); "
+            "const v = Math.abs(raw) < 0.005 ? 0 : raw; "
+            "const sign = v > 0 ? '+' : ''; "
+            "return `${sign}${v.toLocaleString('pl-PL', "
+            "{ minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`; }"
+        )
+        options = {
+            "defaultColDef": {
+                "sortable": True,
+                "filter": True,
+                "resizable": True,
+            },
+            "columnDefs": [
+                {
+                    "headerName": "Ticker",
+                    "field": "ticker",
+                    "pinned": "left",
+                    "filter": "agTextColumnFilter",
+                    "minWidth": 110,
+                    "width": 120,
+                },
+                {
+                    "headerName": "Ilość",
+                    "field": "shares",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 80,
+                    ":valueFormatter": SHARES_FORMATTER,
+                },
+                {
+                    "headerName": "Śr. cena",
+                    "field": "average_price",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 110,
+                    ":valueFormatter": MONEY_FORMATTER,
+                },
+                {
+                    "headerName": "Kurs",
+                    "field": "current_price",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 110,
+                    ":valueFormatter": price_formatter,
+                    "cellClassRules": {
+                        "text-amber-400": "data && data.missing_price === true",
+                    },
+                },
+                {
+                    "headerName": "Wartość",
+                    "field": "value",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 120,
+                    ":valueFormatter": MONEY_FORMATTER,
+                },
+                {
+                    "headerName": "Waga %",
+                    "field": "weight_pct",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 90,
+                    ":valueFormatter": pct_formatter,
+                },
+                {
+                    "headerName": "P/L (PLN)",
+                    "field": "profit_loss",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 125,
+                    ":valueFormatter": SIGNED_MONEY_FORMATTER,
+                    "cellClassRules": PNL_CLASS_RULES,
+                },
+                {
+                    "headerName": "P/L %",
+                    "field": "profit_loss_pct",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 95,
+                    ":valueFormatter": signed_pct_formatter,
+                    "cellClassRules": PNL_CLASS_RULES,
+                },
+                {
+                    "headerName": "Zmiana dz. %",
+                    "field": "daily_change_pct",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 135,
+                    ":valueFormatter": signed_pct_formatter,
+                    "cellClassRules": PNL_CLASS_RULES,
+                },
+            ],
+            "rowData": rows,
+            "pinnedBottomRowData": pinned_bottom_rows,
+            "rowClassRules": {
+                "font-bold": "data && data.is_summary === true",
+                "cursor-pointer": "data && !data.is_cash && !data.is_summary",
+            },
+            "domLayout": "autoHeight",
+            "localeText": {
+                "noRowsToShow": "Brak pozycji w portfelu",
+            },
+        }
+        with card("w-full mb-4"):
+            section_title("Pozycje portfela")
+            # Override NiceGUI's fixed .nicegui-aggrid height (16rem) so autoHeight stays inside the card.
+            grid = ui.aggrid(options).classes("w-full").style("height: auto")
+            grid.on("rowClicked", self._handle_position_click)
 
     @ui.refreshable
     def build_pie_chart(self):
@@ -511,126 +777,165 @@ class Dashboard:
         fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template="plotly_dark")
         ui.plotly(fig).classes("w-full h-[clamp(320px,55vh,560px)]")
 
-    def build_transaction_filters(self):
-        type_options = {"ALL": "Wszystkie typy"} | {
-            operation_type: operation_type
-            for operation_type in sorted(SUPPORTED_OPERATION_TYPES)
-        }
-        with ui.row().classes("w-full gap-3 items-end flex-wrap mb-3"):
-            ui.input(
-                label="Data od",
-                value=self.transaction_filter_start,
-                on_change=lambda e: self._handle_transaction_filter_change(
-                    "start", e.value
-                ),
-            ).props("type=date").classes("min-w-48")
-            ui.input(
-                label="Data do",
-                value=self.transaction_filter_end,
-                on_change=lambda e: self._handle_transaction_filter_change(
-                    "end", e.value
-                ),
-            ).props("type=date").classes("min-w-48")
-            ui.input(
-                label="Ticker",
-                value=self.transaction_filter_ticker,
-                placeholder="np. PKO",
-                on_change=lambda e: self._handle_transaction_filter_change(
-                    "ticker", e.value
-                ),
-            ).classes("min-w-48")
-            ui.select(
-                label="Typ transakcji",
-                value=self.transaction_filter_type,
-                options=type_options,
-                on_change=lambda e: self._handle_transaction_filter_change(
-                    "type", e.value
-                ),
-            ).classes("min-w-48")
-
     @ui.refreshable
     def build_transactions_table(self):
-        if self.transactions.empty:
-            ui.label("Brak transakcji.").classes(MUTED_TEXT_CLASSES)
-            return
-
-        df_filtered = filter_transactions(
-            self.transactions,
-            start_date=self.transaction_filter_start,
-            end_date=self.transaction_filter_end,
-            ticker=self.transaction_filter_ticker,
-            operation_type=self.transaction_filter_type,
+        rows = build_transactions_grid_rows(self.transactions)
+        date_comparator = (
+            "(filterLocalDateAtMidnight, cellValue) => { "
+            "if (!cellValue) return -1; "
+            "const parts = String(cellValue).slice(0, 10).split('-'); "
+            "const cellDate = new Date("
+            "Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])); "
+            "if (cellDate < filterLocalDateAtMidnight) return -1; "
+            "if (cellDate > filterLocalDateAtMidnight) return 1; "
+            "return 0; }"
         )
-        if df_filtered.empty:
-            ui.label("Brak transakcji spełniających wybrane filtry.").classes(
-                MUTED_TEXT_CLASSES
-            )
-            return
-
-        values = pd.Series(
-            df_filtered["price"].to_numpy(dtype=float), index=df_filtered.index
-        )
-        security_operations = df_filtered["type"].isin(SECURITY_OPERATION_TYPES)
-        values.loc[security_operations] = df_filtered.loc[
-            security_operations, "shares"
-        ].astype(float) * df_filtered.loc[security_operations, "price"].astype(float)
-        df_filtered = df_filtered.assign(
-            value=values, date=df_filtered["date"].astype(str)
-        )
-        rows = df_filtered.fillna(0).to_dict(orient="records")
-        columns = [
-            {"name": "date", "label": "Data", "field": "date"},
-            {"name": "type", "label": "Typ", "field": "type"},
-            {"name": "ticker", "label": "Ticker", "field": "ticker"},
-            {"name": "shares", "label": "Ilość", "field": "shares"},
-            {"name": "price", "label": "Cena", "field": "price"},
-            {"name": "commission", "label": "Prowizja", "field": "commission"},
-            {"name": "value", "label": "Wartość", "field": "value"},
-        ]
-        table = (
-            ui.table(
-                columns=columns,
-                rows=rows,
-                row_key="id",
-                selection="single",
-                pagination={"rowsPerPage": 0},
-            )
-            .props("dense virtual-scroll hide-pagination")
-            .style("height: 220px")
-            .classes(f"w-full {CARD_CLASSES}")
+        options = {
+            "defaultColDef": {
+                "sortable": True,
+                "filter": True,
+                "resizable": True,
+            },
+            "columnDefs": [
+                {
+                    "headerName": "Data",
+                    "field": "date",
+                    "filter": "agDateColumnFilter",
+                    "filterParams": {":comparator": date_comparator},
+                    "sort": "desc",
+                    "minWidth": 115,
+                },
+                {
+                    "headerName": "Typ",
+                    "field": "type",
+                    "filter": "agTextColumnFilter",
+                    "minWidth": 105,
+                },
+                {
+                    "headerName": "Ticker",
+                    "field": "ticker",
+                    "filter": "agTextColumnFilter",
+                    "minWidth": 115,
+                },
+                {
+                    "headerName": "Ilość",
+                    "field": "shares",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 90,
+                    ":valueFormatter": SHARES_FORMATTER,
+                },
+                {
+                    "headerName": "Cena",
+                    "field": "price",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 115,
+                    ":valueFormatter": MONEY_FORMATTER,
+                },
+                {
+                    "headerName": "Prowizja",
+                    "field": "commission",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 110,
+                    ":valueFormatter": MONEY_FORMATTER,
+                },
+                {
+                    "headerName": "Wartość",
+                    "field": "value",
+                    "filter": "agNumberColumnFilter",
+                    "type": "rightAligned",
+                    "minWidth": 125,
+                    ":valueFormatter": MONEY_FORMATTER,
+                },
+            ],
+            "rowData": rows,
+            ":getRowId": "(params) => String(params.data.id)",
+            "rowSelection": {
+                "mode": "singleRow",
+                "checkboxes": False,
+                "enableClickSelection": True,
+            },
+            "localeText": {
+                "noRowsToShow": "Brak transakcji.",
+            },
+        }
+        grid = ui.aggrid(options).classes("w-full").style("height: 360px")
+        grid.on(
+            "rowDoubleClicked",
+            lambda e: self._open_edit_transaction_dialog_for_row(
+                e.args.get("data") if isinstance(e.args, dict) else None
+            ),
         )
         with ui.row().classes("w-full justify-end gap-2 mt-2"):
             ui.button(
-                "Edytuj", on_click=lambda: self._open_edit_transaction_dialog(table)
+                "Edytuj", on_click=lambda: self._open_edit_transaction_dialog(grid)
             ).props("outline")
             ui.button(
                 "Usuń",
-                on_click=lambda: self._open_delete_transaction_dialog(table),
+                on_click=lambda: self._open_delete_transaction_dialog(grid),
                 color="red",
             ).props("outline")
 
     @ui.refreshable
     def build_best_worst_transactions(self):
         ranking = self.portfolio.get_trades_profit_loss_ranking()
-        if ranking.empty:
-            ui.label("Brak zamkniętych transakcji.").classes(MUTED_TEXT_CLASSES)
-            return
-        ranking = ranking.assign(profit_loss=ranking["profit_loss"].round(2)).rename(
-            columns={"ticker": "Ticker", "profit_loss": "Zysk / Strata"}
-        )
-        best_three = ranking.head(3)
-        worst_three = ranking.tail(3)
-        with ui.row().classes("w-full gap-4"):
-            with card("w-full sm:w-64"):
-                section_title("Największy zysk z tickera")
-                ui.table.from_pandas(best_three).classes(
-                    "w-full bg-slate-800 text-green"
-                )
-            with card("w-full sm:w-64"):
-                section_title("Największa strata z tickera")
-                ui.table.from_pandas(worst_three).classes(
-                    "w-full bg-slate-800 text-red"
-                )
+        best_rows, worst_rows = split_ranking_grid_rows(ranking)
+
+        def build_card(title, rows, sort_direction, empty_text):
+            options = {
+                "defaultColDef": {
+                    "sortable": True,
+                    "filter": True,
+                    "resizable": True,
+                },
+                "columnDefs": [
+                    {
+                        "headerName": "Ticker",
+                        "field": "ticker",
+                        "filter": "agTextColumnFilter",
+                        "minWidth": 130,
+                        "flex": 1,
+                    },
+                    {
+                        "headerName": "Zrealizowany P/L",
+                        "field": "profit_loss",
+                        "filter": "agNumberColumnFilter",
+                        "type": "rightAligned",
+                        "sort": sort_direction,
+                        "minWidth": 195,
+                        "flex": 1,
+                        ":valueFormatter": SIGNED_MONEY_FORMATTER,
+                        "cellClassRules": PNL_CLASS_RULES,
+                    },
+                ],
+                "rowData": rows,
+                "headerHeight": 48,
+                "rowHeight": 42,
+                "localeText": {
+                    "noRowsToShow": empty_text,
+                },
+            }
+            with card("w-full md:w-[460px] max-w-full"):
+                section_title(title)
+                # Header (48px) + 5 rows (5 * 42px) + borders (2px) = 260px; extra rows scroll inside the grid.
+                ui.aggrid(options).classes("w-full").style("height: 260px")
+
+        empty_all = "Brak zamkniętych transakcji."
+        with ui.row().classes("w-full gap-4 flex-wrap items-start"):
+            build_card(
+                "Ranking najlepszych",
+                best_rows,
+                "desc",
+                empty_all if ranking.empty else "Brak pozycji z zyskiem.",
+            )
+            build_card(
+                "Ranking najgorszych",
+                worst_rows,
+                "asc",
+                empty_all if ranking.empty else "Brak pozycji ze stratą.",
+            )
 
     def build_insert_transaction_form(self):
         with card("w-full lg:w-auto max-w-full"):
@@ -857,17 +1162,6 @@ class Dashboard:
                 ui.button("Usuń portfel", color="red", on_click=delete)
         dialog.open()
 
-    def _handle_transaction_filter_change(self, filter_name, value):
-        if filter_name == "start":
-            self.transaction_filter_start = value
-        elif filter_name == "end":
-            self.transaction_filter_end = value
-        elif filter_name == "ticker":
-            self.transaction_filter_ticker = value or ""
-        elif filter_name == "type":
-            self.transaction_filter_type = value or "ALL"
-        self.build_transactions_table.refresh()
-
     def _handle_main_chart_days_selection(self, days):
         self.main_days = days
         self.build_main_chart.refresh()
@@ -880,11 +1174,24 @@ class Dashboard:
         self.chart_mode = mode
         self.build_main_chart.refresh()
 
+    async def _handle_position_click(self, event):
+        ticker = extract_clickable_position_ticker(event.args, self.portfolio.tickers)
+        if ticker is None:
+            return
+        self.selected_ticker = ticker
+        self.build_ticker_selection_controls.refresh()
+        if self.tabs is not None and self.tab_details is not None:
+            self.tabs.set_value(self.tab_details)
+        await self._handle_ticker_selection(ticker)
+
     async def _handle_ticker_selection(self, ticker):
         self.selected_ticker = ticker
+        portfolio = self.portfolio
         self.build_ticker_details_chart.refresh()
         self.build_transactions_table.refresh()
-        await asyncio.to_thread(self.portfolio.refresh_ticker_history_ohlc, ticker)
+        await asyncio.to_thread(portfolio.refresh_ticker_history_ohlc, ticker)
+        if portfolio is not self.portfolio or self.selected_ticker != ticker:
+            return
         self.build_ticker_details_chart.refresh()
         self.build_app_header.refresh()
 
@@ -910,6 +1217,7 @@ class Dashboard:
                     break
             self._apply_portfolio_state()
             self.build_kpi_cards.refresh()
+            self.build_positions_table.refresh()
             self.build_pie_chart.refresh()
             self.build_main_chart.refresh()
             self.build_app_header.refresh()
@@ -999,15 +1307,21 @@ class Dashboard:
         await self._start_market_refresh()
         ui.notify("Dane portfela zostały odświeżone!", color="green")
 
-    def _selected_transaction(self, table):
-        if not table.selected:
+    async def _selected_transaction(self, grid):
+        row = await grid.get_selected_row()
+        if not row:
             ui.notify("Najpierw wybierz transakcję.", color="orange")
             return None
-        return table.selected[0]
+        return row
 
-    def _open_edit_transaction_dialog(self, table):
-        transaction = self._selected_transaction(table)
+    async def _open_edit_transaction_dialog(self, grid):
+        transaction = await self._selected_transaction(grid)
         if transaction is None:
+            return
+        self._open_edit_transaction_dialog_for_row(transaction)
+
+    def _open_edit_transaction_dialog_for_row(self, transaction):
+        if not isinstance(transaction, dict) or "id" not in transaction:
             return
         with ui.dialog() as dialog, card("w-full sm:w-96 max-w-[calc(100vw-2rem)]"):
             section_title(
@@ -1101,8 +1415,8 @@ class Dashboard:
                 f"Nie zaktualizowano transakcji: {ex}", color="red", duration=10.0
             )
 
-    def _open_delete_transaction_dialog(self, table):
-        transaction = self._selected_transaction(table)
+    async def _open_delete_transaction_dialog(self, grid):
+        transaction = await self._selected_transaction(grid)
         if transaction is None:
             return
         with ui.dialog() as dialog, card():
@@ -1224,6 +1538,8 @@ class Dashboard:
             tab_general = ui.tab("Ogólne")
             tab_details = ui.tab("Szczegóły")
             tab_data_settings = ui.tab("Dane i Ustawienia")
+        self.tabs = tabs
+        self.tab_details = tab_details
 
         with ui.tab_panels(tabs, value=tab_general).classes("w-full bg-transparent"):
             with ui.tab_panel(tab_general):
@@ -1232,6 +1548,7 @@ class Dashboard:
                 ):
                     with ui.element("div").classes("w-full xl:w-auto grow min-w-0"):
                         self.build_kpi_cards()
+                        self.build_positions_table()
                     with ui.element("div").classes("w-full xl:w-96 shrink-0"):
                         self.build_pie_chart()
                 with ui.row().classes(
@@ -1266,7 +1583,6 @@ class Dashboard:
                     self.build_export_form()
                 with card("w-full mt-4"):
                     section_title("Zarządzanie transakcjami", "text-lg font-bold mb-3")
-                    self.build_transaction_filters()
                     self.build_transactions_table()
 
 

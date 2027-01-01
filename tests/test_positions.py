@@ -9,9 +9,9 @@ import pandas as pd
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP_DIR))
 
-import main as main_module
-import portfolio as portfolio_module
-from portfolio import CASH_LABEL, POSITION_COLUMNS, Portfolio
+import main as main_module  # noqa: E402
+import portfolio as portfolio_module  # noqa: E402
+from portfolio import CASH_LABEL, POSITION_COLUMNS, Portfolio  # noqa: E402
 
 COLUMNS = ["date", "ticker", "type", "shares", "price", "currency", "commission"]
 
