@@ -1,4 +1,6 @@
 import asyncio
+import inspect
+import io
 import os
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -32,6 +34,7 @@ from database import (
     init_db,
     list_portfolios,
     rename_portfolio,
+    restore_deleted_transaction,
     update_transaction,
 )
 from nicegui import app, ui
@@ -46,6 +49,8 @@ from transaction_rules import (
     DIVIDEND,
     SECURITY_OPERATION_TYPES,
     SUPPORTED_OPERATION_TYPES,
+    prepare_transactions,
+    validate_no_oversell,
 )
 
 CARD_CLASSES = "bg-slate-800 text-white"
@@ -66,6 +71,9 @@ SIGNED_MONEY_FORMATTER = (
     "return `${sign}${v.toLocaleString('pl-PL', "
     "{ minimumFractionDigits: 2, maximumFractionDigits: 2 })} PLN`; }"
 )
+SHARES_PRECISION = 6
+PRICE_PRECISION = 4
+COMMISSION_PRECISION = 2
 SHARES_FORMATTER = (
     "(params) => params.value == null ? '' : "
     "Number(params.value).toLocaleString('pl-PL', "
@@ -559,6 +567,249 @@ def normalize_transaction_form_values(operation_type, ticker, shares, commission
     return ticker, shares, commission
 
 
+def _duplicate_key(date_value, ticker_value, shares_value, price_value):
+    date_str = pd.Timestamp(date_value).strftime("%Y-%m-%d")
+    ticker_str = str(ticker_value or "").strip().upper()
+    shares_num = 0.0 if pd.isna(shares_value) else round(float(shares_value), 6)
+    price_num = 0.0 if pd.isna(price_value) else round(float(price_value), 6)
+    return (date_str, ticker_str, shares_num, price_num)
+
+
+def find_duplicate_transactions(existing_df, candidate_df):
+    if (
+        existing_df is None
+        or existing_df.empty
+        or candidate_df is None
+        or candidate_df.empty
+    ):
+        return []
+    existing_keys = {
+        _duplicate_key(row["date"], row["ticker"], row["shares"], row["price"])
+        for row in existing_df.to_dict("records")
+    }
+    matches = []
+    for idx, row in enumerate(candidate_df.to_dict("records")):
+        key = _duplicate_key(row["date"], row["ticker"], row["shares"], row["price"])
+        if key in existing_keys:
+            matches.append({"index": idx, "data": row})
+    return matches
+
+
+def validate_transaction_form_fields(
+    date_value,
+    ticker_value,
+    operation_type,
+    shares_value,
+    price_value,
+    currency_value,
+    commission_value,
+):
+    errors = {}
+    op = str(operation_type or "").strip().upper()
+    if op not in SUPPORTED_OPERATION_TYPES:
+        errors["type"] = "Wybierz poprawny typ operacji."
+
+    if not date_value:
+        errors["date"] = "Podaj datę operacji."
+    else:
+        try:
+            parsed_date = pd.Timestamp(date_value).normalize()
+            if pd.isna(parsed_date):
+                raise ValueError("invalid date")
+            if parsed_date > pd.Timestamp.today().normalize():
+                errors["date"] = "Data nie może być z przyszłości."
+        except (TypeError, ValueError):
+            errors["date"] = "Nieprawidłowy format daty (RRRR-MM-DD)."
+
+    is_security = op in SECURITY_OPERATION_TYPES
+    normalized_ticker = str(ticker_value or "").strip().upper()
+    if is_security and (not normalized_ticker or normalized_ticker == DEFAULT_CURRENCY):
+        errors["ticker"] = "Podaj symbol spółki inny niż PLN."
+
+    if is_security:
+        try:
+            shares_num = float(shares_value)
+            if shares_num <= 0:
+                errors["shares"] = "Ilość musi być większa od zera."
+        except (TypeError, ValueError):
+            errors["shares"] = "Podaj poprawną liczbę akcji."
+
+    try:
+        price_num = float(price_value)
+        if price_num < 0:
+            errors["price"] = "Wartość nie może być ujemna."
+    except (TypeError, ValueError):
+        errors["price"] = (
+            "Podaj poprawną cenę." if is_security else "Podaj poprawną kwotę."
+        )
+
+    if is_security and commission_value is not None and commission_value != "":
+        try:
+            if float(commission_value) < 0:
+                errors["commission"] = "Prowizja nie może być ujemna."
+        except (TypeError, ValueError):
+            errors["commission"] = "Podaj poprawną prowizję."
+
+    if not str(currency_value or "").strip():
+        errors["currency"] = "Podaj walutę."
+
+    return errors
+
+
+CSV_COLUMN_MAPPING = {
+    "time": "date",
+    "data": "date",
+    "symbol": "ticker",
+    "akcja": "ticker",
+    "shares": "shares",
+    "ilosc": "shares",
+    "ilość": "shares",
+    "price": "price",
+    "cena": "price",
+    "commission": "commission",
+    "prowizja": "commission",
+    "currency": "currency",
+    "waluta": "currency",
+}
+
+
+def preview_csv_import(content_bytes, existing_df):
+    if not content_bytes:
+        return {
+            "valid_rows": [],
+            "prepared_df": pd.DataFrame(),
+            "errors": [{"row": 0, "message": "Plik CSV jest pusty."}],
+            "duplicates": [],
+        }
+
+    text = content_bytes.decode("utf-8-sig", errors="replace")
+    first_line = text.splitlines()[0] if text.splitlines() else ""
+    separator = ";" if first_line.count(";") > first_line.count(",") else ","
+    try:
+        raw_df = pd.read_csv(io.StringIO(text), sep=separator)
+    except Exception as ex:  # noqa: BLE001
+        return {
+            "valid_rows": [],
+            "prepared_df": pd.DataFrame(),
+            "errors": [{"row": 0, "message": f"Nie udało się odczytać CSV: {ex}"}],
+            "duplicates": [],
+        }
+
+    raw_df.columns = [str(c).lower().strip() for c in raw_df.columns]
+    raw_df = raw_df.rename(columns=CSV_COLUMN_MAPPING)
+    if "schema_version" in raw_df.columns:
+        raw_df = raw_df.drop(columns=["schema_version"])
+    required_defaults = {
+        "currency": DEFAULT_CURRENCY,
+        "commission": 0.0,
+        "shares": 0.0,
+        "price": 0.0,
+    }
+    for col, default_val in required_defaults.items():
+        if col not in raw_df.columns:
+            raw_df[col] = default_val
+
+    if raw_df.empty:
+        return {
+            "valid_rows": [],
+            "prepared_df": pd.DataFrame(),
+            "errors": [{"row": 0, "message": "Brak wierszy danych w pliku CSV."}],
+            "duplicates": [],
+        }
+
+    valid_frames = []
+    errors = []
+    duplicates = []
+    existing_keys = (
+        {
+            _duplicate_key(row["date"], row["ticker"], row["shares"], row["price"])
+            for row in existing_df.to_dict("records")
+        }
+        if existing_df is not None and not existing_df.empty
+        else set()
+    )
+
+    for idx, row in raw_df.iterrows():
+        csv_row_number = int(idx) + 2
+        try:
+            prepared_row = prepare_transactions(pd.DataFrame([row]))
+        except Exception as ex:  # noqa: BLE001
+            errors.append({"row": csv_row_number, "message": str(ex)})
+            continue
+        valid_frames.append(prepared_row)
+        rec = prepared_row.iloc[0]
+        key = _duplicate_key(rec["date"], rec["ticker"], rec["shares"], rec["price"])
+        if key in existing_keys:
+            duplicates.append(
+                {
+                    "row": csv_row_number,
+                    "data": {
+                        "date": pd.Timestamp(rec["date"]).strftime("%Y-%m-%d"),
+                        "type": str(rec["type"]),
+                        "ticker": str(rec["ticker"]),
+                        "shares": float(rec["shares"]),
+                        "price": float(rec["price"]),
+                    },
+                }
+            )
+
+    prepared_df = (
+        pd.concat(valid_frames, ignore_index=True) if valid_frames else pd.DataFrame()
+    )
+    if not errors and not prepared_df.empty:
+        try:
+            combined = (
+                pd.concat(
+                    [
+                        existing_df[list(prepared_df.columns)],
+                        prepared_df,
+                    ],
+                    ignore_index=True,
+                )
+                if existing_df is not None and not existing_df.empty
+                else prepared_df
+            )
+            validate_no_oversell(combined)
+        except Exception as ex:  # noqa: BLE001
+            errors.append({"row": 0, "message": str(ex)})
+
+    valid_rows = []
+    if not prepared_df.empty:
+        for record in prepared_df.to_dict("records"):
+            valid_rows.append(
+                {
+                    "date": pd.Timestamp(record["date"]).strftime("%Y-%m-%d"),
+                    "type": str(record["type"]),
+                    "ticker": str(record["ticker"]),
+                    "shares": float(record["shares"]),
+                    "price": float(record["price"]),
+                    "currency": str(record["currency"]),
+                    "commission": float(record["commission"]),
+                }
+            )
+    return {
+        "valid_rows": valid_rows,
+        "prepared_df": prepared_df,
+        "errors": errors,
+        "duplicates": duplicates,
+    }
+
+
+def build_export_filename(portfolio_name, file_format, export_date=None):
+    safe_name = "".join(
+        char if char.isalnum() or char in "-_" else "-"
+        for char in (portfolio_name or "portfel")
+    ).strip("-")
+    if not safe_name:
+        safe_name = "portfel"
+    date_str = (
+        pd.Timestamp(export_date).strftime("%Y-%m-%d")
+        if export_date is not None
+        else pd.Timestamp.today().strftime("%Y-%m-%d")
+    )
+    return f"stockflow-{safe_name}-{date_str}.{file_format}"
+
+
 class Dashboard:
     def __init__(self, storage=None):
         self._market_refresh_task = None
@@ -721,6 +972,9 @@ class Dashboard:
             self.build_ticker_details_chart.refresh()
             self.build_transactions_table.refresh()
             self.build_best_worst_transactions.refresh()
+            self.build_insert_transaction_form.refresh()
+            self.build_csv_upload_form.refresh()
+            self.build_export_form.refresh()
 
     @staticmethod
     def _format_money(value):
@@ -1390,17 +1644,24 @@ class Dashboard:
                 empty_all if ranking.empty else "Brak pozycji ze stratą.",
             )
 
+    @ui.refreshable
     def build_insert_transaction_form(self):
+        today_str = pd.Timestamp.today().strftime("%Y-%m-%d")
+        ticker_options = get_searchable_tickers(
+            self.portfolio.tickers, self.transactions
+        )
         with card("w-full lg:w-auto max-w-full"):
             section_title("Dodaj Transakcję")
             with ui.row().classes("w-auto gap-4 items-start flex-wrap"):
-                with ui.column().classes("gap-4"):
+                with ui.column().classes("gap-1"):
                     date_input = (
-                        ui.date()
+                        ui.date(value=today_str)
                         .props("outlined color=blue-grey-9")
                         .classes("bg-slate-800")
                     )
-                with ui.column().classes("gap-4"):
+                    date_error = ui.label("").classes(f"text-xs {NEGATIVE_CLASSES}")
+                    date_error.set_visibility(False)
+                with ui.column().classes("gap-3"):
                     type_input = (
                         ui.select(
                             label="Typ",
@@ -1408,35 +1669,80 @@ class Dashboard:
                             options=sorted(SUPPORTED_OPERATION_TYPES),
                         )
                         .props("outlined")
-                        .classes("bg-slate-800")
+                        .classes("bg-slate-800 min-w-44")
                     )
-                    ticker_container = ui.column().classes("gap-4")
+                    ticker_container = ui.column().classes("gap-1")
                     with ticker_container:
                         ticker_input = (
-                            ui.input(label="Ticker")
+                            ui.select(
+                                label="Ticker",
+                                options=ticker_options,
+                                value=None,
+                                with_input=True,
+                                new_value_mode="add-unique",
+                                clearable=True,
+                            )
                             .props("outlined")
-                            .classes("bg-slate-800")
+                            .classes("bg-slate-800 min-w-44")
                         )
+                        ticker_error = ui.label("").classes(
+                            f"text-xs {NEGATIVE_CLASSES}"
+                        )
+                        ticker_error.set_visibility(False)
                         self._new_tx_ticker_input = ticker_input
-                    shares_container = ui.column().classes("gap-4")
+                    shares_container = ui.column().classes("gap-1")
                     with shares_container:
                         shares_input = (
-                            ui.number(label="Ilość", precision=2)
+                            ui.number(
+                                label="Ilość",
+                                precision=SHARES_PRECISION,
+                                step=0.000001,
+                            )
                             .props("outlined")
-                            .classes("bg-slate-800")
+                            .classes("bg-slate-800 min-w-44")
                         )
-                with ui.column().classes("gap-4"):
-                    currency_input = ui.input(
-                        label="Waluta", value=DEFAULT_CURRENCY
-                    ).props("outlined")
-                    price_input = ui.number(
-                        label="Cena za jednostkę", precision=2
-                    ).props("outlined")
-                    commission_container = ui.column().classes("gap-4")
+                        shares_error = ui.label("").classes(
+                            f"text-xs {NEGATIVE_CLASSES}"
+                        )
+                        shares_error.set_visibility(False)
+                with ui.column().classes("gap-3"):
+                    with ui.column().classes("gap-1"):
+                        currency_input = ui.input(
+                            label="Waluta", value=DEFAULT_CURRENCY
+                        ).props("outlined")
+                        currency_error = ui.label("").classes(
+                            f"text-xs {NEGATIVE_CLASSES}"
+                        )
+                        currency_error.set_visibility(False)
+                    with ui.column().classes("gap-1"):
+                        price_input = ui.number(
+                            label="Cena za jednostkę",
+                            precision=PRICE_PRECISION,
+                            step=0.0001,
+                        ).props("outlined")
+                        price_error = ui.label("").classes(
+                            f"text-xs {NEGATIVE_CLASSES}"
+                        )
+                        price_error.set_visibility(False)
+                    commission_container = ui.column().classes("gap-1")
                     with commission_container:
                         commission_input = ui.number(
-                            label="Prowizja", precision=2
+                            label="Prowizja",
+                            precision=COMMISSION_PRECISION,
+                            step=0.01,
                         ).props("outlined")
+                        commission_error = ui.label("").classes(
+                            f"text-xs {NEGATIVE_CLASSES}"
+                        )
+                        commission_error.set_visibility(False)
+                    error_labels = {
+                        "date": date_error,
+                        "ticker": ticker_error,
+                        "shares": shares_error,
+                        "price": price_error,
+                        "currency": currency_error,
+                        "commission": commission_error,
+                    }
                     ui.button(
                         "Dodaj",
                         on_click=lambda: self._handle_insert_transaction(
@@ -1447,6 +1753,7 @@ class Dashboard:
                             price_input.value,
                             currency_input.value,
                             commission_input.value,
+                            error_labels=error_labels,
                         ),
                         color="blue-grey-9",
                     ).classes("text-white")
@@ -1457,10 +1764,14 @@ class Dashboard:
                 shares_container.set_visibility(config["show_shares"])
                 commission_container.set_visibility(config["show_commission"])
                 price_input.label = config["price_label"]
+                for label in error_labels.values():
+                    label.text = ""
+                    label.set_visibility(False)
 
             type_input.on_value_change(update_field_visibility)
             update_field_visibility()
 
+    @ui.refreshable
     def build_csv_upload_form(self):
         with card("w-full sm:w-96 max-w-full mt-4"):
             section_title("Wgraj Transakcje z CSV")
@@ -1471,6 +1782,7 @@ class Dashboard:
                 "max-w-full"
             ).props("color=blue-grey-9 text-white")
 
+    @ui.refreshable
     def build_export_form(self):
         with card("w-full sm:w-72 max-w-full mt-4"):
             section_title("Eksportuj transakcje")
@@ -1803,21 +2115,18 @@ class Dashboard:
         if self.view_state.active_portfolio_id is None:
             ui.notify("Najpierw załóż portfel.", color="orange")
             return
-        safe_name = "".join(
-            char if char.isalnum() or char in "-_" else "-"
-            for char in (self.active_portfolio_name or "portfel")
-        ).strip("-")
+        filename = build_export_filename(self.active_portfolio_name, file_format)
         try:
             if file_format == "csv":
                 ui.download(
                     export_transactions_csv(self.view_state.active_portfolio_id),
-                    filename=f"stockflow-{safe_name}.csv",
+                    filename=filename,
                     media_type="text/csv;charset=utf-8",
                 )
             elif file_format == "json":
                 ui.download(
                     export_transactions_json(self.view_state.active_portfolio_id),
-                    filename=f"stockflow-{safe_name}.json",
+                    filename=filename,
                     media_type="application/json;charset=utf-8",
                 )
             else:
@@ -1827,7 +2136,7 @@ class Dashboard:
                 f"Nie udało się wyeksportować danych: {ex}", color="red", duration=10.0
             )
 
-    def _handle_insert_transaction(
+    def _commit_insert_transaction(
         self,
         date_input,
         ticker_input,
@@ -1837,14 +2146,6 @@ class Dashboard:
         currency_input,
         commission_input,
     ):
-        ticker_input, shares_input, commission_input = (
-            normalize_transaction_form_values(
-                type_input, ticker_input, shares_input, commission_input
-            )
-        )
-        if self.view_state.active_portfolio_id is None:
-            ui.notify("Najpierw załóż portfel.", color="orange")
-            return
         try:
             add_transactions(
                 date_input,
@@ -1870,6 +2171,94 @@ class Dashboard:
             )
             return
         ui.notify("Transakcja została pomyślnie dodana!", color="green")
+
+    def _handle_insert_transaction(
+        self,
+        date_input,
+        ticker_input,
+        type_input,
+        shares_input,
+        price_input,
+        currency_input,
+        commission_input,
+        error_labels=None,
+    ):
+        if self.view_state.active_portfolio_id is None:
+            ui.notify("Najpierw załóż portfel.", color="orange")
+            return
+
+        errors = validate_transaction_form_fields(
+            date_input,
+            ticker_input,
+            type_input,
+            shares_input,
+            price_input,
+            currency_input,
+            commission_input,
+        )
+        if error_labels is not None:
+            for field, label in error_labels.items():
+                message = errors.get(field, "")
+                label.text = message
+                label.set_visibility(bool(message))
+        if errors:
+            return
+
+        ticker_norm, shares_norm, commission_norm = normalize_transaction_form_values(
+            type_input, ticker_input, shares_input, commission_input
+        )
+        candidate = pd.DataFrame(
+            [
+                {
+                    "date": date_input,
+                    "ticker": ticker_norm,
+                    "type": type_input,
+                    "shares": shares_norm if shares_norm is not None else 0.0,
+                    "price": price_input if price_input is not None else 0.0,
+                    "currency": currency_input,
+                    "commission": (
+                        commission_norm if commission_norm is not None else 0.0
+                    ),
+                }
+            ]
+        )
+        duplicates = find_duplicate_transactions(self.transactions, candidate)
+        if duplicates:
+            with ui.dialog() as dialog, card("w-full sm:w-96 max-w-[calc(100vw-2rem)]"):
+                section_title("Możliwa duplikacja")
+                ui.label(
+                    f"W portfelu {self.active_portfolio_name} istnieje już transakcja "
+                    f"z datą {date_input}, tickerem {ticker_norm}, ilością "
+                    f"{shares_norm:g} i ceną {float(price_input):g}."
+                ).classes("text-amber-400")
+
+                def confirm_insert():
+                    dialog.close()
+                    self._commit_insert_transaction(
+                        date_input,
+                        ticker_norm,
+                        type_input,
+                        shares_norm,
+                        price_input,
+                        currency_input,
+                        commission_norm,
+                    )
+
+                with ui.row().classes("justify-end gap-2 mt-2"):
+                    ui.button("Anuluj", on_click=dialog.close).props("outline")
+                    ui.button("Zapisz mimo to", on_click=confirm_insert)
+            dialog.open()
+            return
+
+        self._commit_insert_transaction(
+            date_input,
+            ticker_norm,
+            type_input,
+            shares_norm,
+            price_input,
+            currency_input,
+            commission_norm,
+        )
 
     async def _handle_refresh(self):
         self._update_state()
@@ -1908,16 +2297,25 @@ class Dashboard:
             shares_container = ui.column()
             with shares_container:
                 shares_input = ui.number(
-                    label="Ilość", value=transaction["shares"], precision=2
+                    label="Ilość",
+                    value=transaction["shares"],
+                    precision=SHARES_PRECISION,
+                    step=0.000001,
                 )
             currency_input = ui.input(label="Waluta", value=transaction["currency"])
             price_input = ui.number(
-                label="Cena / kwota", value=transaction["price"], precision=2
+                label="Cena / kwota",
+                value=transaction["price"],
+                precision=PRICE_PRECISION,
+                step=0.0001,
             )
             commission_container = ui.column()
             with commission_container:
                 commission_input = ui.number(
-                    label="Prowizja", value=transaction["commission"], precision=2
+                    label="Prowizja",
+                    value=transaction["commission"],
+                    precision=COMMISSION_PRECISION,
+                    step=0.01,
                 )
 
             def update_field_visibility():
@@ -2001,20 +2399,158 @@ class Dashboard:
                 )
         dialog.open()
 
+    def _show_undo_delete_toast(self, deleted_transaction_id):
+        toast = ui.element("div").classes(
+            "fixed bottom-6 left-1/2 -translate-x-1/2 z-50 "
+            "bg-slate-900 border border-slate-600 text-white "
+            "rounded-lg px-4 py-3 shadow-xl flex items-center gap-4"
+        )
+        timer = ui.timer(10.0, toast.delete, once=True)
+
+        def dismiss():
+            timer.cancel()
+            toast.delete()
+
+        def undo():
+            dismiss()
+            try:
+                restore_deleted_transaction(transaction_id=deleted_transaction_id)
+                self._update_state()
+                self._start_market_refresh()
+                ui.notify("Transakcja została przywrócona.", color="green")
+            except Exception as ex:  # noqa: BLE001
+                ui.notify(
+                    f"Nie udało się przywrócić transakcji: {ex}",
+                    color="red",
+                    duration=10.0,
+                )
+
+        with toast:
+            ui.label(f"Usunięto transakcję #{deleted_transaction_id}.").classes(
+                "text-sm"
+            )
+            ui.button("Cofnij", on_click=undo, color="primary").props("dense")
+            ui.button("Zamknij", on_click=dismiss).props("flat dense size=sm")
+
     def _remove_transaction(self, dialog, transaction_id):
         try:
             delete_transaction(transaction_id)
             dialog.close()
             self._update_state()
             self._start_market_refresh()
-            ui.notify("Transakcja została usunięta i objęta audytem.", color="green")
+            self._show_undo_delete_toast(int(transaction_id))
         except Exception as ex:
             ui.notify(f"Nie usunięto transakcji: {ex}", color="red", duration=10.0)
 
-    async def _handle_csv_upload(self, e):
-        import inspect
-        import io
+    def _open_csv_preview_dialog(self, preview):
+        target_portfolio_id = self.view_state.active_portfolio_id
+        target_portfolio_name = self.active_portfolio_name
+        valid_rows = preview["valid_rows"]
+        errors = preview["errors"]
+        duplicates = preview["duplicates"]
+        prepared_df = preview["prepared_df"]
 
+        with ui.dialog() as dialog, card("w-full max-w-3xl"):
+            section_title(f"Podgląd importu CSV → {target_portfolio_name}")
+            ui.label(
+                f"Do dodania: {len(valid_rows)} · Błędy: {len(errors)} · "
+                f"Możliwe duplikaty: {len(duplicates)}"
+            ).classes("text-sm")
+
+            if errors:
+                with card("w-full bg-red-950/60 border border-red-700 p-3"):
+                    ui.label(
+                        "Import zablokowany — popraw błędne wiersze w pliku:"
+                    ).classes(f"text-sm font-bold {NEGATIVE_CLASSES}")
+                    for err in errors[:20]:
+                        prefix = (
+                            f"Wiersz {err['row']}: " if err["row"] > 0 else "Błąd: "
+                        )
+                        ui.label(f"{prefix}{err['message']}").classes("text-xs")
+
+            if duplicates:
+                with card("w-full bg-amber-950/50 border border-amber-700 p-3"):
+                    ui.label(
+                        f"Wykryto {len(duplicates)} możliwych duplikatów względem "
+                        f"portfela {target_portfolio_name}:"
+                    ).classes("text-sm font-bold text-amber-400")
+                    for dup in duplicates[:10]:
+                        d = dup["data"]
+                        ui.label(
+                            f"Wiersz {dup['row']}: {d['date']} {d['type']} "
+                            f"{d['ticker']} · {d['shares']:g} × {d['price']:g}"
+                        ).classes("text-xs")
+
+            if valid_rows:
+                preview_rows = [
+                    {**row, "id": idx} for idx, row in enumerate(valid_rows)
+                ]
+                ui.aggrid(
+                    {
+                        "columnDefs": [
+                            {"headerName": "Data", "field": "date", "minWidth": 110},
+                            {"headerName": "Typ", "field": "type", "minWidth": 95},
+                            {
+                                "headerName": "Ticker",
+                                "field": "ticker",
+                                "minWidth": 100,
+                            },
+                            {
+                                "headerName": "Ilość",
+                                "field": "shares",
+                                "type": "rightAligned",
+                                "minWidth": 90,
+                                ":valueFormatter": SHARES_FORMATTER,
+                            },
+                            {
+                                "headerName": "Cena",
+                                "field": "price",
+                                "type": "rightAligned",
+                                "minWidth": 105,
+                                ":valueFormatter": MONEY_FORMATTER,
+                            },
+                            {
+                                "headerName": "Prowizja",
+                                "field": "commission",
+                                "type": "rightAligned",
+                                "minWidth": 100,
+                                ":valueFormatter": MONEY_FORMATTER,
+                            },
+                        ],
+                        "rowData": preview_rows,
+                    }
+                ).classes("w-full").style("height: 240px")
+
+            def confirm_import():
+                if errors or prepared_df.empty:
+                    return
+                try:
+                    add_transactions_df(prepared_df, target_portfolio_id)
+                except Exception as ex:  # noqa: BLE001
+                    ui.notify(f"Nie zapisano importu: {ex}", color="red", duration=10.0)
+                    return
+                dialog.close()
+                self._update_state()
+                self._start_market_refresh()
+                ui.notify(
+                    f"Zaimportowano {len(prepared_df)} transakcji do portfela "
+                    f"{target_portfolio_name}!",
+                    color="green",
+                )
+
+            with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                ui.button("Anuluj", on_click=dialog.close).props("outline")
+                confirm_button = ui.button(
+                    "Importuj", on_click=confirm_import, color="primary"
+                )
+                if errors or not valid_rows:
+                    confirm_button.disable()
+        dialog.open()
+
+    async def _handle_csv_upload(self, e):
+        if self.view_state.active_portfolio_id is None:
+            ui.notify("Najpierw załóż portfel.", color="orange")
+            return
         try:
             if hasattr(e, "file"):
                 res = e.file.read()
@@ -2022,59 +2558,14 @@ class Dashboard:
                 res = e.content.read()
             else:
                 raise AttributeError("Brak atrybutu pliku w obiekcie zdarzenia.")
-            if inspect.isawaitable(res):
-                content_bytes = await res
-            else:
-                content_bytes = res
-            try:
-                df = pd.read_csv(io.BytesIO(content_bytes), sep=None, engine="python")
-            except Exception:
-                df = pd.read_csv(io.BytesIO(content_bytes), sep=";")
-            df.columns = [str(c).lower().strip() for c in df.columns]
-            column_mapping = {
-                "time": "date",
-                "data": "date",
-                "symbol": "ticker",
-                "akcja": "ticker",
-                "shares": "shares",
-                "ilosc": "shares",
-                "ilość": "shares",
-                "price": "price",
-                "cena": "price",
-                "commission": "commission",
-                "prowizja": "commission",
-                "currency": "currency",
-                "waluta": "currency",
-            }
-            df = df.rename(columns=column_mapping)
-            required_defaults = {
-                "currency": DEFAULT_CURRENCY,
-                "commission": 0.0,
-                "shares": 0.0,
-                "price": 0.0,
-            }
-            for col, default_val in required_defaults.items():
-                if col not in df.columns:
-                    df[col] = default_val
-            if "date" in df.columns:
-                df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-            add_transactions_df(df, self.view_state.active_portfolio_id)
+            content_bytes = await res if inspect.isawaitable(res) else res
+            preview = preview_csv_import(content_bytes, self.transactions)
         except Exception as ex:
             ui.notify(
                 f"Błąd podczas wczytywania pliku: {ex}", color="red", duration=10.0
             )
             return
-        try:
-            self._update_state()
-            self._start_market_refresh()
-        except Exception as ex:
-            ui.notify(
-                f"Transakcje zostały dodane, ale nie udało się odświeżyć panelu: {ex}",
-                color="red",
-                duration=10.0,
-            )
-            return
-        ui.notify(f"Pomyślnie załadowano {len(df)} transakcji!", color="green")
+        self._open_csv_preview_dialog(preview)
 
     ### ---Build UI--- ###
 

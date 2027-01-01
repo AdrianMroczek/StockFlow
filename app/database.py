@@ -406,6 +406,85 @@ def delete_transaction(transaction_id):
             raise
 
 
+def restore_deleted_transaction(*, transaction_id=None, audit_id=None):
+    if transaction_id is None and audit_id is None:
+        raise ValueError("Wymagane jest podanie transaction_id lub audit_id")
+
+    init_db()
+    with database_connection() as conn:
+        try:
+            conn.execute("BEGIN TRANSACTION")
+            if audit_id is not None:
+                audit_row = conn.execute(
+                    "SELECT id, transaction_id, old_data FROM transaction_audit "
+                    "WHERE id = ? AND action = 'DELETE'",
+                    [int(audit_id)],
+                ).fetchone()
+            else:
+                audit_row = conn.execute(
+                    "SELECT id, transaction_id, old_data FROM transaction_audit "
+                    "WHERE transaction_id = ? AND action = 'DELETE' "
+                    "ORDER BY changed_at DESC, id DESC LIMIT 1",
+                    [int(transaction_id)],
+                ).fetchone()
+
+            if audit_row is None or not audit_row[2]:
+                raise ValueError("Nie znaleziono usuniętej transakcji w audycie")
+
+            payload = json.loads(audit_row[2])
+            portfolio_id = int(payload["portfolio_id"])
+            _ensure_portfolio_exists(conn, portfolio_id)
+
+            restored_input = {
+                column: payload.get(column) for column in TRANSACTION_COLUMNS
+            }
+            prepared = prepare_transactions(pd.DataFrame([restored_input])).iloc[0]
+
+            existing = conn.execute(
+                f"SELECT {', '.join(TRANSACTION_COLUMNS)} FROM transactions "
+                "WHERE portfolio_id = ?",
+                [portfolio_id],
+            ).df()
+            validate_no_oversell(
+                pd.concat(
+                    [existing, pd.DataFrame([prepared[TRANSACTION_COLUMNS]])],
+                    ignore_index=True,
+                )
+            )
+
+            new_id = int(
+                conn.execute(
+                    "INSERT INTO transactions "
+                    "(id, portfolio_id, date, ticker, type, shares, price, currency, commission) "
+                    "VALUES (nextval('seq_transactions_id'), ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "RETURNING id",
+                    [
+                        portfolio_id,
+                        prepared["date"],
+                        prepared["ticker"],
+                        prepared["type"],
+                        float(prepared["shares"]),
+                        float(prepared["price"]),
+                        prepared["currency"],
+                        float(prepared["commission"]),
+                    ],
+                ).fetchone()[0]
+            )
+            audit_payload = prepared.copy()
+            audit_payload["portfolio_id"] = portfolio_id
+            conn.execute(
+                "INSERT INTO transaction_audit "
+                "(id, transaction_id, action, old_data, new_data) "
+                "VALUES (nextval('seq_transaction_audit_id'), ?, 'RESTORE', NULL, ?)",
+                [new_id, _serialize_transaction(audit_payload)],
+            )
+            conn.commit()
+            return new_id
+        except Exception:
+            conn.rollback()
+            raise
+
+
 def get_transaction_audit(transaction_id=None):
     init_db()
     query = "SELECT * FROM transaction_audit"

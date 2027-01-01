@@ -498,6 +498,66 @@ class PortfolioTransactionTests(unittest.TestCase):
         self.assertAlmostEqual(rows[1]["commission"], 1.5)
         self.assertAlmostEqual(rows[2]["value"], 15.0)
 
+    def test_fractional_shares_preserve_precision_across_db_and_exports(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original_db_file = database.DB_FILE
+            database.DB_FILE = os.path.join(temp_dir, "fractional.duckdb")
+            try:
+                source_id = default_portfolio_id()
+                target_id = database.create_portfolio("TARGET")
+                shares = 0.123456
+                price = 123.4567
+                commission = 1.25
+
+                database.add_transactions(
+                    "2026-01-10",
+                    "VWCE.DE",
+                    "BUY",
+                    shares,
+                    price,
+                    "PLN",
+                    commission,
+                    portfolio_id=source_id,
+                )
+                stored = database.get_all_transactions(source_id).iloc[0]
+                self.assertAlmostEqual(float(stored["shares"]), shares, places=9)
+                self.assertAlmostEqual(float(stored["price"]), price, places=9)
+                self.assertAlmostEqual(
+                    float(stored["commission"]), commission, places=9
+                )
+
+                updated_shares = 0.654321
+                database.update_transaction(int(stored["id"]), shares=updated_shares)
+                updated = database.get_all_transactions(source_id).iloc[0]
+                self.assertAlmostEqual(
+                    float(updated["shares"]), updated_shares, places=9
+                )
+
+                json_payload = json.loads(database.export_transactions_json(source_id))
+                self.assertAlmostEqual(
+                    float(json_payload["transactions"][0]["shares"]),
+                    updated_shares,
+                    places=9,
+                )
+                self.assertAlmostEqual(
+                    float(json_payload["transactions"][0]["price"]), price, places=9
+                )
+
+                csv_text = database.export_transactions_csv(source_id)
+                database.add_transactions_df(
+                    pd.read_csv(io.StringIO(csv_text)), target_id
+                )
+                reimported = database.get_all_transactions(target_id).iloc[0]
+                self.assertAlmostEqual(
+                    float(reimported["shares"]), updated_shares, places=9
+                )
+                self.assertAlmostEqual(float(reimported["price"]), price, places=9)
+                self.assertAlmostEqual(
+                    float(reimported["commission"]), commission, places=9
+                )
+            finally:
+                database.DB_FILE = original_db_file
+
     def test_transaction_fields_follow_operation_type(self):
         self.assertEqual(
             main_module.transaction_field_config("BUY")["price_label"],
