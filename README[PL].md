@@ -18,7 +18,7 @@ python -m pip install -r requirements.txt
 python app\main.py
 ```
 
-Aplikacja jest dostępna pod adresem `http://localhost:8001`. Przy pierwszym uruchomieniu katalog `data` i baza `data\stockflow.duckdb` są tworzone automatycznie.
+Aplikacja jest dostępna pod adresem `http://localhost:8005`. Przy pierwszym uruchomieniu katalog `data` i baza `data\stockflow.duckdb` są tworzone automatycznie.
 
 ## Uruchomienie w Dockerze
 
@@ -57,7 +57,7 @@ Workflow `.github\workflows\ci.yml` wykonuje lint i testy dla każdego pull requ
 
 ## Znane ograniczenia
 
-- interfejs nasłuchuje na `0.0.0.0:8001` i nie ma wbudowanego uwierzytelnienia; nie wystawiaj aplikacji bez dodatkowej ochrony, np. localhost, proxy z uwierzytelnieniem i TLS,
+- interfejs nasłuchuje na `0.0.0.0:8005` i nie ma wbudowanego uwierzytelnienia; nie wystawiaj aplikacji bez dodatkowej ochrony, np. localhost, proxy z uwierzytelnieniem i TLS,
 - aplikacja obsługuje jeden ledger/konto,
 - nie ma automatycznego backupu ani procedury restore,
 - notowania są dostarczane przez zewnętrzny serwis Yahoo Finance i mogą być niekompletne lub chwilowo niedostępne,

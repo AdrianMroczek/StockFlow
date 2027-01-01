@@ -11,9 +11,14 @@ APP_DIR = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP_DIR))
 
 import database  # noqa: E402
-import main as main_module  # noqa: E402
 import portfolio as portfolio_module  # noqa: E402
 from portfolio import Portfolio  # noqa: E402
+from ui.forms import (  # noqa: E402
+    build_export_filename,
+    find_duplicate_transactions,
+    preview_csv_import,
+    validate_transaction_form_fields,
+)
 
 
 class Stage5Tests(unittest.TestCase):
@@ -32,9 +37,7 @@ class Stage5Tests(unittest.TestCase):
         database.DB_FILE = self.original_db_file
 
     def test_form_field_validation_and_duplicate_detection(self):
-        errors_buy = main_module.validate_transaction_form_fields(
-            "", "PLN", "BUY", 0, -5, "", -1
-        )
+        errors_buy = validate_transaction_form_fields("", "PLN", "BUY", 0, -5, "", -1)
         self.assertIn("date", errors_buy)
         self.assertIn("ticker", errors_buy)
         self.assertIn("shares", errors_buy)
@@ -42,7 +45,7 @@ class Stage5Tests(unittest.TestCase):
         self.assertIn("currency", errors_buy)
         self.assertIn("commission", errors_buy)
 
-        errors_deposit = main_module.validate_transaction_form_fields(
+        errors_deposit = validate_transaction_form_fields(
             "2026-01-01", "", "DEPOSIT", None, 1000, "PLN", None
         )
         self.assertEqual(errors_deposit, {})
@@ -80,12 +83,8 @@ class Stage5Tests(unittest.TestCase):
                 }
             ]
         )
-        self.assertEqual(
-            len(main_module.find_duplicate_transactions(existing, dup_candidate)), 1
-        )
-        self.assertEqual(
-            main_module.find_duplicate_transactions(existing, diff_candidate), []
-        )
+        self.assertEqual(len(find_duplicate_transactions(existing, dup_candidate)), 1)
+        self.assertEqual(find_duplicate_transactions(existing, diff_candidate), [])
 
     def test_csv_preview_blocks_invalid_rows_and_scopes_duplicates_per_portfolio(self):
         database.init_db()
@@ -100,7 +99,7 @@ class Stage5Tests(unittest.TestCase):
             "2026-01-02,AAA.WA,BUY,2,100,PLN,0\n"
             "2026-01-03,BBB.WA,BUY,-1,50,PLN,0\n"
         ).encode("utf-8")
-        preview_ike = main_module.preview_csv_import(
+        preview_ike = preview_csv_import(
             csv_with_error, database.get_all_transactions(ike_id)
         )
         self.assertEqual(len(preview_ike["errors"]), 1)
@@ -116,16 +115,16 @@ class Stage5Tests(unittest.TestCase):
         # Duplicate in IKE, NOT a duplicate in empty OKI.
         self.assertEqual(
             len(
-                main_module.preview_csv_import(
-                    valid_csv, database.get_all_transactions(ike_id)
-                )["duplicates"]
+                preview_csv_import(valid_csv, database.get_all_transactions(ike_id))[
+                    "duplicates"
+                ]
             ),
             1,
         )
         self.assertEqual(
-            main_module.preview_csv_import(
-                valid_csv, database.get_all_transactions(oki_id)
-            )["duplicates"],
+            preview_csv_import(valid_csv, database.get_all_transactions(oki_id))[
+                "duplicates"
+            ],
             [],
         )
 
@@ -163,7 +162,7 @@ class Stage5Tests(unittest.TestCase):
 
     def test_export_filename_and_csv_round_trip_all_operation_types(self):
         self.assertEqual(
-            main_module.build_export_filename("IKE", "csv", export_date="2027-03-01"),
+            build_export_filename("IKE", "csv", export_date="2027-03-01"),
             "stockflow-IKE-2027-03-01.csv",
         )
         database.init_db()
@@ -222,7 +221,7 @@ class Stage5Tests(unittest.TestCase):
         )
 
         csv_bytes = database.export_transactions_csv(source_id).encode("utf-8")
-        preview = main_module.preview_csv_import(
+        preview = preview_csv_import(
             csv_bytes, database.get_all_transactions(target_id)
         )
         self.assertEqual(preview["errors"], [])

@@ -13,9 +13,14 @@ APP_DIR = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP_DIR))
 
 import database  # noqa: E402
-import main as main_module  # noqa: E402
 import portfolio as portfolio_module  # noqa: E402
 from portfolio import MarketDataError, Portfolio  # noqa: E402
+from ui.forms import (  # noqa: E402
+    filter_transactions,
+    normalize_transaction_form_values,
+    transaction_field_config,
+)
+from ui.grids import build_transactions_grid_rows  # noqa: E402
 
 COLUMNS = ["date", "ticker", "type", "shares", "price", "currency", "commission"]
 
@@ -452,7 +457,7 @@ class PortfolioTransactionTests(unittest.TestCase):
             ]
         )
 
-        result = main_module.filter_transactions(
+        result = filter_transactions(
             source,
             start_date="2026-01-02",
             end_date="2026-01-03",
@@ -466,7 +471,7 @@ class PortfolioTransactionTests(unittest.TestCase):
 
     def test_build_transactions_grid_rows_computes_value_and_defaults(self):
         self.assertEqual(
-            main_module.build_transactions_grid_rows(pd.DataFrame()),
+            build_transactions_grid_rows(pd.DataFrame()),
             [],
         )
         source = pd.DataFrame(
@@ -486,7 +491,7 @@ class PortfolioTransactionTests(unittest.TestCase):
                 "commission",
             ],
         )
-        rows = main_module.build_transactions_grid_rows(source)
+        rows = build_transactions_grid_rows(source)
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows[0]["id"], 1)
         self.assertEqual(rows[0]["date"], "2026-01-01")
@@ -560,17 +565,15 @@ class PortfolioTransactionTests(unittest.TestCase):
 
     def test_transaction_fields_follow_operation_type(self):
         self.assertEqual(
-            main_module.transaction_field_config("BUY")["price_label"],
+            transaction_field_config("BUY")["price_label"],
             "Cena za jednostkę",
         )
-        self.assertTrue(main_module.transaction_field_config("BUY")["show_shares"])
-        self.assertTrue(main_module.transaction_field_config("DIVIDEND")["show_ticker"])
-        self.assertFalse(
-            main_module.transaction_field_config("DIVIDEND")["show_shares"]
-        )
-        self.assertFalse(main_module.transaction_field_config("DEPOSIT")["show_ticker"])
+        self.assertTrue(transaction_field_config("BUY")["show_shares"])
+        self.assertTrue(transaction_field_config("DIVIDEND")["show_ticker"])
+        self.assertFalse(transaction_field_config("DIVIDEND")["show_shares"])
+        self.assertFalse(transaction_field_config("DEPOSIT")["show_ticker"])
         self.assertEqual(
-            main_module.normalize_transaction_form_values("WITHDRAW", "AAA.WA", 4, 2),
+            normalize_transaction_form_values("WITHDRAW", "AAA.WA", 4, 2),
             ("PLN", 0.0, 0.0),
         )
 
