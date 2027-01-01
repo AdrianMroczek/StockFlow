@@ -9,9 +9,12 @@ import pandas as pd
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP_DIR))
 
-import main as main_module  # noqa: E402
 import portfolio as portfolio_module  # noqa: E402
 from portfolio import CASH_LABEL, POSITION_COLUMNS, Portfolio  # noqa: E402
+from ui.grids import (  # noqa: E402
+    build_positions_grid_data,
+    extract_clickable_position_ticker,
+)
 
 COLUMNS = ["date", "ticker", "type", "shares", "price", "currency", "commission"]
 
@@ -204,7 +207,7 @@ class PositionsTests(unittest.TestCase):
         self.assertTrue(pd.isna(row["daily_change_pct"]))
 
     def test_build_positions_grid_data_empty_and_summary(self):
-        empty_rows, empty_summary = main_module.build_positions_grid_data(
+        empty_rows, empty_summary = build_positions_grid_data(
             Portfolio(transactions([]), refresh_prices=False).get_positions()
         )
         self.assertEqual(empty_rows, [])
@@ -222,7 +225,7 @@ class PositionsTests(unittest.TestCase):
             {"AAA.WA": [50.0, 65.0]},
             index=pd.DatetimeIndex(["2026-01-08", "2026-01-09"]),
         )
-        rows, summary = main_module.build_positions_grid_data(portfolio.get_positions())
+        rows, summary = build_positions_grid_data(portfolio.get_positions())
         self.assertEqual(len(rows), 3)
         self.assertIsNone(rows[1]["current_price"])
         self.assertTrue(rows[1]["missing_price"])
@@ -241,16 +244,14 @@ class PositionsTests(unittest.TestCase):
             refresh_prices=False,
         )
         only_unpriced.prices = pd.DataFrame(index=only_unpriced.history_index)
-        _, unpriced_summary = main_module.build_positions_grid_data(
-            only_unpriced.get_positions()
-        )
+        _, unpriced_summary = build_positions_grid_data(only_unpriced.get_positions())
         self.assertIsNone(unpriced_summary[0]["value"])
         self.assertIsNone(unpriced_summary[0]["profit_loss"])
 
     def test_extract_clickable_position_ticker(self):
         valid = ["AAA.WA", "BBB.WA"]
         self.assertEqual(
-            main_module.extract_clickable_position_ticker(
+            extract_clickable_position_ticker(
                 {"data": {"ticker": "AAA.WA", "is_cash": False, "is_summary": False}},
                 valid,
             ),
@@ -258,19 +259,19 @@ class PositionsTests(unittest.TestCase):
         )
         # Cash row, summary row, pinned row, and unknown ticker must not open details.
         self.assertIsNone(
-            main_module.extract_clickable_position_ticker(
+            extract_clickable_position_ticker(
                 {"data": {"ticker": CASH_LABEL, "is_cash": True, "is_summary": False}},
                 valid,
             )
         )
         self.assertIsNone(
-            main_module.extract_clickable_position_ticker(
+            extract_clickable_position_ticker(
                 {"data": {"ticker": "Suma", "is_cash": False, "is_summary": True}},
                 valid,
             )
         )
         self.assertIsNone(
-            main_module.extract_clickable_position_ticker(
+            extract_clickable_position_ticker(
                 {
                     "rowPinned": "bottom",
                     "data": {"ticker": "AAA.WA", "is_cash": False, "is_summary": False},
@@ -279,12 +280,12 @@ class PositionsTests(unittest.TestCase):
             )
         )
         self.assertIsNone(
-            main_module.extract_clickable_position_ticker(
+            extract_clickable_position_ticker(
                 {"data": {"ticker": "ZZZ.WA", "is_cash": False, "is_summary": False}},
                 valid,
             )
         )
-        self.assertIsNone(main_module.extract_clickable_position_ticker({}, valid))
+        self.assertIsNone(extract_clickable_position_ticker({}, valid))
 
 
 if __name__ == "__main__":

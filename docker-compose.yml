@@ -3,7 +3,16 @@ services:
     build: .
     container_name: stockflow_app
     ports:
-      - "8001:8001"
+      # Use "127.0.0.1:8005:8005" if you do not need LAN access.
+      - "8005:8005"
+    environment:
+      - STOCKFLOW_STORAGE_SECRET=${STOCKFLOW_STORAGE_SECRET:-stockflow-local-dev-secret}
+      - NICEGUI_STORAGE_PATH=/app/.nicegui
+      - TZ=Europe/Warsaw
     volumes:
       - ./data:/app/data
+      - nicegui_storage:/app/.nicegui
     restart: unless-stopped
+
+volumes:
+  nicegui_storage:

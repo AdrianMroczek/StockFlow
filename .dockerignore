@@ -3,6 +3,7 @@
 .idea
 .venv
 venv
+.nicegui
 __pycache__
 **/__pycache__
 *.py[cod]
@@ -19,10 +20,15 @@ htmlcov
 secrets
 credentials
 data
+tests
 *.duckdb
 *.duckdb.wal
 *.csv
 *.log
 Dockerfile*
 docker-compose*.yml
-README.md
+README*.md
+ruff*.toml
+requirements-dev.txt
+.gitignore
+.dockerignore

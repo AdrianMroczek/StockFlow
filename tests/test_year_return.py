@@ -7,8 +7,9 @@ import pandas as pd
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP_DIR))
 
-import main as main_module  # noqa: E402
 from portfolio import calculate_year_return, get_available_return_years  # noqa: E402
+from ui.charts import extract_clickable_donut_ticker  # noqa: E402
+from ui.components import calculate_kpi_deltas  # noqa: E402
 
 
 def history_frame(rows):
@@ -196,7 +197,7 @@ class YearReturnTests(unittest.TestCase):
                 },
             ]
         )
-        deltas = main_module.calculate_kpi_deltas(history, positions)
+        deltas = calculate_kpi_deltas(history, positions)
         self.assertAlmostEqual(deltas["day_delta"], 100.0)
         self.assertAlmostEqual(deltas["day_delta_pct"], 10.0)
         self.assertAlmostEqual(deltas["week_delta"], 200.0)
@@ -208,18 +209,18 @@ class YearReturnTests(unittest.TestCase):
 
         valid = ["BIG.WA", "SMALL.WA"]
         self.assertEqual(
-            main_module.extract_clickable_donut_ticker(
+            extract_clickable_donut_ticker(
                 {"data": {"ticker": "BIG.WA", "is_cash": False}}, valid
             ),
             "BIG.WA",
         )
         self.assertIsNone(
-            main_module.extract_clickable_donut_ticker(
+            extract_clickable_donut_ticker(
                 {"data": {"ticker": "PLN", "is_cash": True}}, valid
             )
         )
         self.assertIsNone(
-            main_module.extract_clickable_donut_ticker(
+            extract_clickable_donut_ticker(
                 {"data": {"ticker": "UNKNOWN.WA", "is_cash": False}}, valid
             )
         )
@@ -234,7 +235,7 @@ class YearReturnTests(unittest.TestCase):
                 ("2026-12-31", 1600.0, 1500.0, 100.0, 500.0),
             ]
         )
-        deltas = main_module.calculate_kpi_deltas(history, pd.DataFrame())
+        deltas = calculate_kpi_deltas(history, pd.DataFrame())
         self.assertAlmostEqual(deltas["day_delta"], 0.0)
         self.assertAlmostEqual(deltas["day_delta_pct"], 0.0)
         self.assertAlmostEqual(deltas["week_delta"], 100.0)

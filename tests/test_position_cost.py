@@ -7,8 +7,8 @@ import pandas as pd
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 sys.path.insert(0, str(APP_DIR))
 
-import main as main_module  # noqa: E402
 from portfolio import Portfolio  # noqa: E402
+from ui.grids import build_ranking_grid_rows, split_ranking_grid_rows  # noqa: E402
 
 COLUMNS = ["date", "ticker", "type", "shares", "price", "currency", "commission"]
 
@@ -93,7 +93,7 @@ class PositionCostTests(unittest.TestCase):
 
     def test_build_ranking_grid_rows_sorts_desc_without_duplicates(self):
         self.assertEqual(
-            main_module.build_ranking_grid_rows(pd.DataFrame()),
+            build_ranking_grid_rows(pd.DataFrame()),
             [],
         )
         source = transactions(
@@ -107,9 +107,7 @@ class PositionCostTests(unittest.TestCase):
             ]
         )
         portfolio = Portfolio(source, refresh_prices=False)
-        rows = main_module.build_ranking_grid_rows(
-            portfolio.get_trades_profit_loss_ranking()
-        )
+        rows = build_ranking_grid_rows(portfolio.get_trades_profit_loss_ranking())
         self.assertEqual([row["ticker"] for row in rows], ["BBB.WA", "AAA.WA"])
         self.assertAlmostEqual(rows[0]["profit_loss"], 52.0)
         self.assertAlmostEqual(rows[1]["profit_loss"], -20.0)
@@ -118,7 +116,7 @@ class PositionCostTests(unittest.TestCase):
         self,
     ):
         self.assertEqual(
-            main_module.split_ranking_grid_rows(pd.DataFrame()),
+            split_ranking_grid_rows(pd.DataFrame()),
             ([], []),
         )
         ranking = pd.DataFrame(
@@ -130,7 +128,7 @@ class PositionCostTests(unittest.TestCase):
                 {"ticker": "DDD.WA", "profit_loss": 0.0},
             ]
         )
-        best, worst = main_module.split_ranking_grid_rows(ranking)
+        best, worst = split_ranking_grid_rows(ranking)
         self.assertEqual(
             [row["ticker"] for row in best], ["BBB.WA", "CCC.WA", "DDD.WA"]
         )
