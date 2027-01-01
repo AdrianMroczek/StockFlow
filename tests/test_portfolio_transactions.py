@@ -17,15 +17,12 @@ import main as main_module  # noqa: E402
 import portfolio as portfolio_module  # noqa: E402
 from portfolio import MarketDataError, Portfolio  # noqa: E402
 
+
 COLUMNS = ["date", "ticker", "type", "shares", "price", "currency", "commission"]
 
 
 def transactions(rows):
     return pd.DataFrame(rows, columns=COLUMNS)
-
-
-def default_portfolio_id():
-    return int(database.list_portfolios().iloc[0]["id"])
 
 
 class PortfolioTransactionTests(unittest.TestCase):
@@ -103,20 +100,10 @@ class PortfolioTransactionTests(unittest.TestCase):
             original_db_file = database.DB_FILE
             database.DB_FILE = os.path.join(temp_dir, "test.duckdb")
             try:
-                portfolio_id = default_portfolio_id()
-                database.add_transactions(
-                    "2026-01-01", "AAA.WA", "BUY", 1, 10, portfolio_id=portfolio_id
-                )
+                database.add_transactions("2026-01-01", "AAA.WA", "BUY", 1, 10)
                 with self.assertRaisesRegex(ValueError, "Sprzedaż ponad stan"):
-                    database.add_transactions(
-                        "2026-01-02",
-                        "AAA.WA",
-                        "SELL",
-                        2,
-                        10,
-                        portfolio_id=portfolio_id,
-                    )
-                self.assertEqual(len(database.get_all_transactions(portfolio_id)), 1)
+                    database.add_transactions("2026-01-02", "AAA.WA", "SELL", 2, 10)
+                self.assertEqual(len(database.get_all_transactions()), 1)
             finally:
                 database.DB_FILE = original_db_file
 
@@ -138,28 +125,17 @@ class PortfolioTransactionTests(unittest.TestCase):
             target_db = Path(temp_dir) / "target" / "stockflow.duckdb"
             database.DB_FILE = str(source_db)
             try:
-                portfolio_id = default_portfolio_id()
-                empty_payload = json.loads(
-                    database.export_transactions_json(portfolio_id)
-                )
-                empty_csv = pd.read_csv(
-                    io.StringIO(database.export_transactions_csv(portfolio_id))
-                )
+                empty_payload = json.loads(database.export_transactions_json())
+                empty_csv = pd.read_csv(io.StringIO(database.export_transactions_csv()))
                 self.assertEqual(empty_payload["transactions"], [])
                 self.assertTrue(empty_csv.empty)
                 self.assertIn("schema_version", empty_csv.columns)
 
                 database.add_transactions(
-                    "2026-01-01",
-                    "SPÓŁKA.WA",
-                    "BUY",
-                    2,
-                    10,
-                    commission=1,
-                    portfolio_id=portfolio_id,
+                    "2026-01-01", "SPÓŁKA.WA", "BUY", 2, 10, commission=1
                 )
-                csv_content = database.export_transactions_csv(portfolio_id)
-                payload = json.loads(database.export_transactions_json(portfolio_id))
+                csv_content = database.export_transactions_csv()
+                payload = json.loads(database.export_transactions_json())
 
                 self.assertEqual(
                     payload["schema_version"], database.EXPORT_SCHEMA_VERSION
@@ -178,9 +154,8 @@ class PortfolioTransactionTests(unittest.TestCase):
                 self.assertIn("SPÓŁKA.WA", csv_content)
 
                 database.DB_FILE = str(target_db)
-                target_portfolio_id = default_portfolio_id()
-                database.add_transactions_df(exported_csv, target_portfolio_id)
-                restored = database.get_all_transactions(target_portfolio_id)
+                database.add_transactions_df(exported_csv)
+                restored = database.get_all_transactions()
                 self.assertEqual(restored["ticker"].tolist(), ["SPÓŁKA.WA"])
                 self.assertEqual(float(restored.iloc[0]["commission"]), 1.0)
             finally:
@@ -362,26 +337,21 @@ class PortfolioTransactionTests(unittest.TestCase):
             original_db_file = database.DB_FILE
             database.DB_FILE = os.path.join(temp_dir, "test.duckdb")
             try:
-                portfolio_id = default_portfolio_id()
-                database.add_transactions(
-                    "2026-01-01", "AAA.WA", "BUY", 1, 10, portfolio_id=portfolio_id
-                )
-                buy_id = int(database.get_all_transactions(portfolio_id).iloc[0]["id"])
+                database.add_transactions("2026-01-01", "AAA.WA", "BUY", 1, 10)
+                buy_id = int(database.get_all_transactions().iloc[0]["id"])
                 database.update_transaction(buy_id, shares=2, price=11)
-                updated = database.get_all_transactions(portfolio_id).iloc[0]
+                updated = database.get_all_transactions().iloc[0]
                 self.assertEqual(float(updated["shares"]), 2.0)
                 self.assertEqual(float(updated["price"]), 11.0)
 
-                database.add_transactions(
-                    "2026-01-02", "AAA.WA", "SELL", 1, 12, portfolio_id=portfolio_id
-                )
+                database.add_transactions("2026-01-02", "AAA.WA", "SELL", 1, 12)
                 with self.assertRaisesRegex(ValueError, "Sprzedaż ponad stan"):
                     database.delete_transaction(buy_id)
 
-                sell_id = int(database.get_all_transactions(portfolio_id).iloc[1]["id"])
+                sell_id = int(database.get_all_transactions().iloc[1]["id"])
                 database.delete_transaction(sell_id)
                 database.delete_transaction(buy_id)
-                self.assertTrue(database.get_all_transactions(portfolio_id).empty)
+                self.assertTrue(database.get_all_transactions().empty)
                 audit = database.get_transaction_audit()
                 self.assertEqual(
                     audit["action"].tolist(), ["UPDATE", "DELETE", "DELETE"]
@@ -410,40 +380,6 @@ class PortfolioTransactionTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result.iloc[0]["date"], "2026-01-03")
         self.assertEqual(result.iloc[0]["ticker"], "PKO.WA")
-
-    def test_build_transactions_grid_rows_computes_value_and_defaults(self):
-        self.assertEqual(
-            main_module.build_transactions_grid_rows(pd.DataFrame()),
-            [],
-        )
-        source = pd.DataFrame(
-            [
-                (1, "2026-01-01", "PLN", "DEPOSIT", None, 1000.0, None, None),
-                (2, "2026-01-02", "AAA.WA", "BUY", 2.5, 20.0, "PLN", 1.5),
-                (3, "2026-01-03", "AAA.WA", "DIVIDEND", 0.0, 15.0, "PLN", 0.0),
-            ],
-            columns=[
-                "id",
-                "date",
-                "ticker",
-                "type",
-                "shares",
-                "price",
-                "currency",
-                "commission",
-            ],
-        )
-        rows = main_module.build_transactions_grid_rows(source)
-        self.assertEqual(len(rows), 3)
-        self.assertEqual(rows[0]["id"], 1)
-        self.assertEqual(rows[0]["date"], "2026-01-01")
-        self.assertEqual(rows[0]["currency"], "PLN")
-        self.assertEqual(rows[0]["shares"], 0.0)
-        self.assertEqual(rows[0]["commission"], 0.0)
-        self.assertAlmostEqual(rows[0]["value"], 1000.0)
-        self.assertAlmostEqual(rows[1]["value"], 50.0)
-        self.assertAlmostEqual(rows[1]["commission"], 1.5)
-        self.assertAlmostEqual(rows[2]["value"], 15.0)
 
     def test_transaction_fields_follow_operation_type(self):
         self.assertEqual(
@@ -494,106 +430,6 @@ class PortfolioTransactionTests(unittest.TestCase):
             request.call_args.kwargs["timeout"],
             portfolio_module.MARKET_REQUEST_TIMEOUT_SECONDS,
         )
-
-    def test_portfolios_are_isolated_and_managed(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            original_db_file = database.DB_FILE
-            database.DB_FILE = os.path.join(temp_dir, "test.duckdb")
-            try:
-                ike_id = default_portfolio_id()
-                self.assertEqual(database.list_portfolios().iloc[0]["name"], "IKE")
-                oki_id = database.create_portfolio("OKI")
-                with self.assertRaisesRegex(ValueError, "już istnieje"):
-                    database.create_portfolio("oki")
-                with self.assertRaisesRegex(ValueError, "nie może być pusta"):
-                    database.create_portfolio("  ")
-
-                database.add_transactions(
-                    "2026-01-01", "PLN", "DEPOSIT", 0, 1000, portfolio_id=ike_id
-                )
-                database.add_transactions(
-                    "2026-01-01", "AAA.WA", "BUY", 2, 10, portfolio_id=ike_id
-                )
-                database.add_transactions(
-                    "2026-01-01", "PLN", "DEPOSIT", 0, 500, portfolio_id=oki_id
-                )
-                # Same ticker, separate holdings: selling in OKI must not
-                # see the IKE position.
-                with self.assertRaisesRegex(ValueError, "Sprzedaż ponad stan"):
-                    database.add_transactions(
-                        "2026-01-02",
-                        "AAA.WA",
-                        "SELL",
-                        1,
-                        10,
-                        portfolio_id=oki_id,
-                    )
-                self.assertEqual(len(database.get_all_transactions(ike_id)), 2)
-                self.assertEqual(len(database.get_all_transactions(oki_id)), 1)
-                self.assertEqual(database.count_portfolio_transactions(ike_id), 2)
-
-                database.rename_portfolio(oki_id, "OKI 2027")
-                names = database.list_portfolios()["name"].tolist()
-                self.assertEqual(names, ["IKE", "OKI 2027"])
-
-                database.delete_portfolio(oki_id)
-                self.assertEqual(database.list_portfolios()["name"].tolist(), ["IKE"])
-                self.assertEqual(len(database.get_all_transactions(ike_id)), 2)
-            finally:
-                database.DB_FILE = original_db_file
-
-    def test_legacy_database_migrates_transactions_to_ike(self):
-        import duckdb
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            original_db_file = database.DB_FILE
-            db_path = os.path.join(temp_dir, "legacy.duckdb")
-            conn = duckdb.connect(db_path)
-            conn.execute("CREATE SEQUENCE seq_transactions_id;")
-            conn.execute(
-                """CREATE TABLE transactions (
-                id INTEGER DEFAULT nextval('seq_transactions_id') PRIMARY KEY,
-                date DATE NOT NULL,
-                ticker VARCHAR NOT NULL,
-                type VARCHAR NOT NULL,
-                shares DOUBLE DEFAULT 0.0,
-                price DOUBLE DEFAULT 0.0,
-                currency VARCHAR DEFAULT 'PLN',
-                commission DOUBLE DEFAULT 0.0
-                )"""
-            )
-            conn.execute(
-                "INSERT INTO transactions "
-                "(date, ticker, type, shares, price, currency, commission) VALUES "
-                "('2026-01-01', 'PLN', 'DEPOSIT', 0, 1000, 'PLN', 0), "
-                "('2026-01-02', 'AAA.WA', 'BUY', 2, 10, 'PLN', 0)"
-            )
-            conn.close()
-
-            database.DB_FILE = db_path
-            try:
-                database.init_db()
-                portfolios = database.list_portfolios()
-                self.assertEqual(portfolios["name"].tolist(), ["IKE"])
-                ike_id = int(portfolios.iloc[0]["id"])
-                migrated = database.get_all_transactions(ike_id)
-                self.assertEqual(len(migrated), 2)
-                self.assertEqual(
-                    float(
-                        migrated.loc[migrated["type"].eq("DEPOSIT"), "price"].iloc[0]
-                    ),
-                    1000.0,
-                )
-                # Idempotent: a second init changes nothing.
-                database.init_db()
-                self.assertEqual(len(database.list_portfolios()), 1)
-                self.assertEqual(len(database.get_all_transactions(ike_id)), 2)
-                # Deleting the last portfolio must not resurrect IKE.
-                database.delete_portfolio(ike_id)
-                database.init_db()
-                self.assertTrue(database.list_portfolios().empty)
-            finally:
-                database.DB_FILE = original_db_file
 
 
 if __name__ == "__main__":
