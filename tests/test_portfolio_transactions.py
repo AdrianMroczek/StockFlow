@@ -357,6 +357,59 @@ class PortfolioTransactionTests(unittest.TestCase):
         self.assertTrue(result.empty)
         self.assertIn("AAA.WA (OHLC)", portfolio.market_errors)
 
+    def test_ohlc_cache_round_trips_volume(self):
+        source = transactions([("2026-01-01", "AAA.WA", "BUY", 1, 10, "PLN", 0)])
+        ohlc = pd.DataFrame(
+            {
+                "Open": [10.0, 10.5],
+                "High": [11.0, 11.5],
+                "Low": [9.5, 10.0],
+                "Close": [10.5, 11.2],
+                "Volume": [12500.0, float("nan")],
+            },
+            index=pd.DatetimeIndex(["2026-01-01", "2026-01-02"]),
+        )
+        portfolio = Portfolio(source, refresh_prices=False)
+        with patch.object(portfolio, "_download_history", return_value=ohlc):
+            refreshed = portfolio.refresh_ticker_history_ohlc("AAA.WA")
+
+        self.assertIn("Volume", refreshed.columns)
+        self.assertEqual(len(refreshed), 2)
+        self.assertEqual(float(refreshed.iloc[0]["Volume"]), 12500.0)
+        self.assertTrue(pd.isna(refreshed.iloc[1]["Volume"]))
+
+        reloaded = Portfolio(source, refresh_prices=False).get_ticker_history_ohlc(
+            "AAA.WA"
+        )
+        self.assertIn("Volume", reloaded.columns)
+        self.assertEqual(len(reloaded), 2)
+        self.assertEqual(float(reloaded.iloc[0]["Volume"]), 12500.0)
+        self.assertTrue(pd.isna(reloaded.iloc[1]["Volume"]))
+
+    def test_ohlc_cache_reads_legacy_records_without_volume(self):
+        source = transactions([("2026-01-01", "AAA.WA", "BUY", 1, 10, "PLN", 0)])
+        legacy_cache = {
+            "ohlc": {
+                "AAA.WA": [
+                    {
+                        "date": "2026-01-01",
+                        "Open": 10.0,
+                        "High": 11.0,
+                        "Low": 9.5,
+                        "Close": 10.5,
+                    }
+                ]
+            }
+        }
+        portfolio_module.MARKET_CACHE_FILE.write_text(
+            json.dumps(legacy_cache), encoding="utf-8"
+        )
+        portfolio = Portfolio(source, refresh_prices=False)
+        loaded = portfolio.get_ticker_history_ohlc("AAA.WA")
+        self.assertEqual(loaded.columns.tolist(), ["Open", "High", "Low", "Close"])
+        self.assertEqual(len(loaded), 1)
+        self.assertNotIn("AAA.WA (cache OHLC)", portfolio.market_errors)
+
     def test_database_transaction_crud_and_audit(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             original_db_file = database.DB_FILE

@@ -2,13 +2,19 @@ import asyncio
 from contextlib import contextmanager
 
 import pandas as pd
-import plotly.graph_objects as go
+from charts import (
+    PORTFOLIO_CHART_MODES,
+    build_candlestick_option,
+    build_composition_donut_option,
+    build_portfolio_history_option,
+    calculate_moving_averages,
+)
 from constants import (
     DEFAULT_CHART_DAYS,
     DEFAULT_CURRENCY,
     MARKET_DATA_PROVIDER,
     MARKET_NOTICE_DURATION_SECONDS,
-    SMA_COLORS,
+    SHARE_TOLERANCE,
     SMA_WINDOWS,
 )
 from database import (
@@ -27,7 +33,11 @@ from database import (
     update_transaction,
 )
 from nicegui import ui
-from portfolio import Portfolio
+from portfolio import (
+    Portfolio,
+    calculate_year_return,
+    get_available_return_years,
+)
 from transaction_rules import (
     BUY,
     CASH_OPERATION_TYPES,
@@ -63,6 +73,15 @@ PNL_CLASS_RULES = {
     POSITIVE_CLASSES: "x != null && Number(x) >= 0.005",
     NEGATIVE_CLASSES: "x != null && Number(x) <= -0.005",
 }
+CHART_RANGE_OPTIONS = (
+    (30, "1M"),
+    (90, "3M"),
+    (180, "6M"),
+    (365, "1R"),
+    (1095, "3R"),
+    (1826, "5R"),
+    (None, "Max"),
+)
 
 
 @contextmanager
@@ -71,10 +90,20 @@ def card(classes=""):
         yield element
 
 
-def kpi_card(label, value, value_classes="text-2xl font-bold"):
+def kpi_card(
+    label,
+    value,
+    value_classes="text-2xl font-bold",
+    sublabel=None,
+    sublabel_classes=None,
+):
     with card("w-full"):
         ui.label(label).classes(f"text-sm {MUTED_TEXT_CLASSES}")
         ui.label(value).classes(value_classes)
+        if sublabel:
+            ui.label(sublabel).classes(
+                sublabel_classes or f"text-xs {MUTED_TEXT_CLASSES}"
+            )
 
 
 def section_title(text, classes="text-lg font-bold mb-2"):
@@ -140,6 +169,125 @@ def extract_clickable_position_ticker(event_args, valid_tickers):
     if not ticker or ticker not in valid_tickers:
         return None
     return str(ticker)
+
+
+def extract_clickable_donut_ticker(event_args, valid_tickers):
+    if not isinstance(event_args, dict):
+        return None
+    data = event_args.get("data")
+    if not isinstance(data, dict):
+        return None
+    if data.get("is_cash"):
+        return None
+    ticker = data.get("ticker")
+    if not ticker or ticker not in valid_tickers:
+        return None
+    return str(ticker)
+
+
+def _compute_value_delta(
+    latest_value, ref_value, latest_invested=None, ref_invested=None
+):
+    if (
+        ref_value is None
+        or pd.isna(ref_value)
+        or latest_value is None
+        or pd.isna(latest_value)
+    ):
+        return None, None
+    current = float(latest_value)
+    previous = float(ref_value)
+    diff = current - previous
+    if (
+        latest_invested is not None
+        and ref_invested is not None
+        and not pd.isna(latest_invested)
+        and not pd.isna(ref_invested)
+    ):
+        diff -= float(latest_invested) - float(ref_invested)
+    pct = (diff / previous * 100) if previous > 0 else None
+    return diff, pct
+
+
+def calculate_kpi_deltas(history_df, positions_df):
+    result = {
+        "day_delta": None,
+        "day_delta_pct": None,
+        "week_delta": None,
+        "week_delta_pct": None,
+        "cash_weight_pct": None,
+        "largest_ticker": None,
+        "largest_value": None,
+        "largest_weight_pct": None,
+        "unrealized_pnl": None,
+    }
+
+    if history_df is not None and not history_df.empty:
+        history = history_df.copy()
+        history["date"] = pd.to_datetime(history["date"], errors="coerce")
+        history["portfolio_value"] = pd.to_numeric(
+            history["portfolio_value"], errors="coerce"
+        )
+        history["available_funds"] = pd.to_numeric(
+            history["available_funds"], errors="coerce"
+        )
+        if "invested_capital" in history.columns:
+            history["invested_capital"] = pd.to_numeric(
+                history["invested_capital"], errors="coerce"
+            )
+        else:
+            history["invested_capital"] = float("nan")
+        valid = history[history["portfolio_value"].notna()].sort_values(by="date")
+        if not valid.empty:
+            latest_row = valid.iloc[-1]
+            latest_val = float(latest_row["portfolio_value"])
+            latest_invested = latest_row["invested_capital"]
+            latest_date = pd.Timestamp(latest_row["date"])
+            latest_cash = float(latest_row["available_funds"])
+            if latest_val > 0 and not pd.isna(latest_cash):
+                result["cash_weight_pct"] = latest_cash / latest_val * 100
+
+            weekdays = valid[valid["date"].dt.dayofweek < 5]
+            ref_series = weekdays if len(weekdays) >= 2 else valid
+            if len(ref_series) >= 2:
+                prev_row = ref_series.iloc[-2]
+                result["day_delta"], result["day_delta_pct"] = _compute_value_delta(
+                    latest_val,
+                    prev_row["portfolio_value"],
+                    latest_invested,
+                    prev_row["invested_capital"],
+                )
+
+            week_cutoff = latest_date - pd.Timedelta(days=7)
+            week_candidates = valid[valid["date"] <= week_cutoff]
+            if not week_candidates.empty:
+                week_row = week_candidates.iloc[-1]
+                result["week_delta"], result["week_delta_pct"] = _compute_value_delta(
+                    latest_val,
+                    week_row["portfolio_value"],
+                    latest_invested,
+                    week_row["invested_capital"],
+                )
+
+    if positions_df is not None and not positions_df.empty:
+        securities = positions_df[
+            ~positions_df["is_cash"].astype(bool)
+            & ~positions_df["missing_price"].astype(bool)
+            & positions_df["value"].notna()
+        ]
+        if not securities.empty:
+            largest = securities.sort_values(by="value", ascending=False).iloc[0]
+            result["largest_ticker"] = str(largest["ticker"])
+            result["largest_value"] = float(largest["value"])
+            result["largest_weight_pct"] = (
+                float(largest["weight_pct"])
+                if not pd.isna(largest["weight_pct"])
+                else None
+            )
+            result["unrealized_pnl"] = _to_grid_number(
+                securities["profit_loss"].sum(min_count=1)
+            )
+    return result
 
 
 def build_transactions_grid_rows(transactions):
@@ -250,7 +398,9 @@ class Dashboard:
         self._last_market_notice = None
         self.main_days = DEFAULT_CHART_DAYS
         self.details_days = DEFAULT_CHART_DAYS
-        self.chart_mode = "all"
+        self.ma_mode = "SMA"
+        self.chart_mode = "value"
+        self.selected_return_year = None
         self.tabs = None
         self.tab_details = None
         self.portfolios = list_portfolios()
@@ -288,6 +438,14 @@ class Dashboard:
             self.selected_ticker = self.portfolio.tickers[0]
         elif not self.portfolio.tickers:
             self.selected_ticker = None
+        available_years = get_available_return_years(self.df_history)
+        current_year = int(pd.Timestamp.today().year)
+        if not available_years:
+            self.selected_return_year = None
+        elif self.selected_return_year not in available_years:
+            self.selected_return_year = (
+                current_year if current_year in available_years else available_years[0]
+            )
 
     def _update_state(self, refresh_ui=True):
         self.portfolios = list_portfolios()
@@ -327,6 +485,25 @@ class Dashboard:
     @staticmethod
     def _format_money(value):
         return "Niedostępne" if pd.isna(value) else f"{float(value):.2f} PLN"
+
+    @staticmethod
+    def _format_money_pl(value):
+        if value is None or pd.isna(value):
+            return "—"
+        return f"{float(value):,.2f}".replace(",", " ").replace(".", ",") + " PLN"
+
+    @staticmethod
+    def _format_signed_delta(value, pct):
+        if value is None or pd.isna(value):
+            return "—"
+        val = 0.0 if abs(float(value)) < 0.005 else float(value)
+        sign = "+" if val > 0 else ""
+        money = f"{sign}{val:,.2f}".replace(",", " ").replace(".", ",") + " PLN"
+        if pct is None or pd.isna(pct):
+            return money
+        p_val = 0.0 if abs(float(pct)) < 0.005 else float(pct)
+        p_sign = "+" if p_val > 0 else ""
+        return f"{money} ({p_sign}{p_val:.2f}%)"
 
     ### ---Widgets methods--- ###
 
@@ -426,11 +603,29 @@ class Dashboard:
             if pd.isna(profit)
             else f"{profit:.2f} PLN ({profit_percentage:.2f}%)"
         )
+        deltas = calculate_kpi_deltas(self.df_history, self.positions)
+        value_sublabel = (
+            f"Dzień: {self._format_signed_delta(deltas['day_delta'], deltas['day_delta_pct'])} · "
+            f"Tydzień: {self._format_signed_delta(deltas['week_delta'], deltas['week_delta_pct'])}"
+        )
+        cash_sublabel = (
+            f"Waga: {deltas['cash_weight_pct']:.2f}% portfela"
+            if deltas["cash_weight_pct"] is not None
+            else None
+        )
+        profit_sublabel = (
+            f"Niezrealizowany (pozycje): {self._format_signed_delta(deltas['unrealized_pnl'], None)}"
+            if deltas["unrealized_pnl"] is not None
+            else None
+        )
+
         with ui.element("div").classes(
             "grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-4 gap-4 mb-4 w-full"
         ):
             kpi_card(
-                "Wartość Portfela", self._format_money(self.latest["portfolio_value"])
+                "Wartość Portfela",
+                self._format_money(self.latest["portfolio_value"]),
+                sublabel=value_sublabel,
             )
             kpi_card(
                 "Zainwestowany Kapitał",
@@ -440,10 +635,93 @@ class Dashboard:
                 "Zysk / Strata",
                 profit_label,
                 f"text-2xl font-bold {profit_loss_color}",
+                sublabel=profit_sublabel,
             )
             kpi_card(
-                "Dostępne Środki", self._format_money(self.latest["available_funds"])
+                "Dostępne Środki",
+                self._format_money(self.latest["available_funds"]),
+                sublabel=cash_sublabel,
             )
+
+        available_years = get_available_return_years(self.df_history)
+        year_return = (
+            calculate_year_return(
+                self.df_history, self.transactions, self.selected_return_year
+            )
+            if self.selected_return_year is not None
+            else None
+        )
+        with ui.element("div").classes(
+            "grid grid-cols-1 md:grid-cols-2 gap-4 mb-4 w-full"
+        ):
+            if deltas["largest_ticker"] is not None:
+                largest_sub = (
+                    f"Wartość: {self._format_money_pl(deltas['largest_value'])}"
+                    + (
+                        f" · Waga: {deltas['largest_weight_pct']:.2f}%"
+                        if deltas["largest_weight_pct"] is not None
+                        else ""
+                    )
+                )
+                kpi_card(
+                    "Największa pozycja",
+                    deltas["largest_ticker"],
+                    sublabel=largest_sub,
+                )
+            else:
+                kpi_card(
+                    "Największa pozycja",
+                    "—",
+                    sublabel="Brak wycenionych pozycji akcyjnych",
+                )
+
+            with card("w-full"):
+                with ui.row().classes("w-full items-center justify-between gap-2"):
+                    title_text = (
+                        year_return["title"]
+                        if year_return is not None
+                        else "Zwrot roczny"
+                    )
+                    ui.label(title_text).classes(f"text-sm {MUTED_TEXT_CLASSES}")
+                    if available_years:
+                        ui.select(
+                            value=self.selected_return_year,
+                            options={y: str(y) for y in available_years},
+                            on_change=lambda e: self._handle_return_year_change(
+                                e.value
+                            ),
+                        ).classes("w-24").props("dense outlined")
+                if year_return is None:
+                    ui.label("Brak danych").classes("text-2xl font-bold")
+                else:
+                    ui.label(
+                        f"Kapitał roku: {self._format_money_pl(year_return['year_capital'])}"
+                    ).classes("text-2xl font-bold")
+                    yr_profit = year_return["profit"]
+                    yr_pct = year_return["return_pct"]
+                    yr_color = (
+                        NEGATIVE_CLASSES
+                        if not pd.isna(yr_profit) and yr_profit < 0
+                        else POSITIVE_CLASSES
+                    )
+                    ui.label(self._format_signed_delta(yr_profit, yr_pct)).classes(
+                        f"text-sm font-semibold {yr_color}"
+                    )
+                    start_label = (
+                        f"Start ({year_return['period_start']}): "
+                        if year_return["is_partial_start_year"]
+                        else "Start (1.01): "
+                    )
+                    breakdown = (
+                        f"{start_label}{self._format_money_pl(year_return['starting_capital'])}"
+                        f" + Wpłaty: {self._format_money_pl(year_return['deposits'])}"
+                        f" − Wypłaty: {self._format_money_pl(year_return['withdrawals'])}"
+                    )
+                    ui.label(breakdown).classes(f"text-xs {MUTED_TEXT_CLASSES}")
+                    if year_return["is_partial_start_year"]:
+                        ui.label(
+                            f"Okres od startu portfela ({year_return['period_start']})"
+                        ).classes("text-xs text-amber-400")
 
     @ui.refreshable
     def build_positions_table(self):
@@ -573,7 +851,8 @@ class Dashboard:
 
     @ui.refreshable
     def build_pie_chart(self):
-        if self.composition.empty or self.composition["value"].sum() == 0:
+        option = build_composition_donut_option(self.composition)
+        if not option:
             with card("w-full h-96 items-center justify-center"):
                 message = (
                     "Brak notowań rynku - wycena jest niedostępna"
@@ -582,135 +861,42 @@ class Dashboard:
                 )
                 ui.label(message).classes(MUTED_TEXT_CLASSES)
             return
-        muted_colors = [
-            "#60a5fa",
-            "#34d399",
-            "#fbbf24",
-            "#f87171",
-            "#a78bfa",
-            "#f472b6",
-            "#2dd4bf",
-            "#818cf8",
-            "#e879f9",
-            "#fb923c",
-            "#4ade80",
-            "#94a3b8",
-            "#a3e635",
-            "#38bdf8",
-            "#fb7185",
-            "#c084fc",
-            "#5eead4",
-            "#fca5a5",
-            "#d8b4fe",
-            "#fde047",
-            "#64748b",
-            "#71717a",
-        ]
-        fig_pie = go.Figure(
-            data=[
-                go.Pie(
-                    labels=self.composition["ticker"],
-                    values=self.composition["value"],
-                    marker=dict(
-                        colors=muted_colors, line=dict(color="#1e293b", width=2)
-                    ),
-                )
-            ]
-        )
-        fig_pie.update_layout(margin=dict(t=0, b=0, l=0, r=0), template="plotly_dark")
-        ui.plotly(fig_pie).classes("w-full h-96")
+        with card("w-full"):
+            section_title("Skład portfela", "text-base font-bold mb-1")
+            chart = ui.echart(option).classes("w-full").style("height: 390px")
+            chart.on("chart:click", self._handle_donut_click)
 
     @ui.refreshable
     def build_main_chart(self):
         if self.df_history.empty:
-            with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
+            with card("w-full h-[clamp(340px,55vh,560px)] items-center justify-center"):
                 ui.label("Brak historii portfela").classes(MUTED_TEXT_CLASSES)
             return
-        max_date = self.df_history["date"].max()
-        start_date = max_date - pd.Timedelta(days=self.main_days)
-        df_filtered = self.df_history[self.df_history["date"] >= start_date].copy()
-        chart_column = "portfolio_value" if self.chart_mode == "all" else "profit"
-        if df_filtered[chart_column].dropna().empty:
-            with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
+        if self.main_days is None:
+            df_filtered = self.df_history
+        else:
+            max_date = self.df_history["date"].max()
+            start_date = max_date - pd.Timedelta(days=self.main_days)
+            df_filtered = self.df_history[self.df_history["date"] >= start_date]
+        option = build_portfolio_history_option(
+            df_filtered,
+            mode=self.chart_mode,
+            full_history=self.df_history,
+        )
+        if not option:
+            with card("w-full h-[clamp(340px,55vh,560px)] items-center justify-center"):
                 ui.label("Wycena niedostępna z powodu braku notowań rynku").classes(
                     MUTED_TEXT_CLASSES
                 )
             return
-        fig = go.Figure()
-        if self.chart_mode == "all":
-            min_yaxis = (
-                (df_filtered["portfolio_value"].min() * 0.4)
-                if df_filtered["portfolio_value"].min() >= 0
-                else (df_filtered["portfolio_value"].min() * 1.15)
+        with card("w-full"):
+            ui.echart(option).classes("w-full").style(
+                "height: clamp(340px, 55vh, 560px)"
             )
-            max_yaxis = (
-                (df_filtered["portfolio_value"].max() * 1.2)
-                if df_filtered["portfolio_value"].max()
-                >= df_filtered["invested_capital"].max()
-                else (df_filtered["invested_capital"].max() * 1.15)
-            )
-            fig.add_trace(
-                go.Bar(
-                    x=df_filtered["date"],
-                    y=df_filtered["portfolio_value"],
-                    hovertemplate="%{y:.2f} PLN",
-                    name="Wartość",
-                    marker_color=[
-                        "green" if p >= 0 else "red" for p in df_filtered["profit"]
-                    ],
-                )
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=df_filtered["date"],
-                    y=df_filtered["invested_capital"],
-                    hovertemplate="%{y:.2f} PLN",
-                    mode="lines",
-                    name="Kapitał",
-                    marker_color="lightgray",
-                )
-            )
-            fig.update_yaxes(range=[min_yaxis, max_yaxis], tickformat=".2f")
-            fig.update_layout(
-                margin=dict(t=10, b=10, l=5, r=5),
-                barmode="stack",
-                template="plotly_dark",
-            )
-        elif self.chart_mode == "profit":
-            min_yaxis = (
-                0
-                if df_filtered["profit"].min() >= 0
-                else (df_filtered["profit"].min() * 1.15)
-            )
-            max_yaxis = df_filtered["profit"].max() * 1.2
-            fig.add_trace(
-                go.Bar(
-                    x=df_filtered["date"],
-                    y=df_filtered["profit"],
-                    hovertemplate="%{y:.2f} PLN",
-                    name="Zysk / Strata",
-                    marker_color=[
-                        "green" if p >= 0 else "red" for p in df_filtered["profit"]
-                    ],
-                )
-            )
-            fig.add_trace(
-                go.Scatter(
-                    x=df_filtered["date"],
-                    y=df_filtered["profit"],
-                    hovertemplate="%{y:.2f} PLN",
-                    mode="lines",
-                    name="Zysk / Strata",
-                    marker_color="lightgray",
-                )
-            )
-            fig.update_yaxes(range=[min_yaxis, max_yaxis], tickformat=".2f")
-            fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template="plotly_dark")
-        ui.plotly(fig).classes("w-full h-[clamp(320px,55vh,560px)]")
 
     @ui.refreshable
     def build_ticker_selection_controls(self):
-        with ui.row().classes("w-auto gap-4 mb-4"):
+        with ui.row().classes("w-auto gap-4 items-center"):
             options = self.portfolio.tickers if self.portfolio.tickers else []
             ui.select(
                 value=self.selected_ticker,
@@ -724,58 +910,57 @@ class Dashboard:
             self.selected_ticker is None
             or self.selected_ticker not in self.portfolio.tickers
         ):
-            with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
+            with card(
+                "w-full h-[clamp(380px,60vh,640px)] items-center justify-center mb-4"
+            ):
                 ui.label("Wybierz spółkę, aby zobaczyć szczegóły").classes(
                     MUTED_TEXT_CLASSES
                 )
             return
-        df_ticker_details = self.portfolio.get_ticker_history_ohlc(self.selected_ticker)
+        df_ticker_details = self.portfolio.get_ticker_history_ohlc(
+            self.selected_ticker
+        ).sort_index()
         if df_ticker_details.empty:
-            with card("w-full h-[clamp(320px,55vh,560px)] items-center justify-center"):
+            with card(
+                "w-full h-[clamp(380px,60vh,640px)] items-center justify-center mb-4"
+            ):
                 ui.label("Ładowanie danych OHLC lub brak dostępnych notowań").classes(
                     MUTED_TEXT_CLASSES
                 )
             return
-        max_date = df_ticker_details.index.max()
-        start_date = max_date - pd.Timedelta(days=self.details_days)
-        sma_values = {
-            f"SMA{window}": df_ticker_details["Close"].rolling(window=window).mean()
-            for window in SMA_WINDOWS
-        }
-        df_ticker_details = df_ticker_details.assign(**sma_values)
-        df_filtered = df_ticker_details[df_ticker_details.index >= start_date].copy()
-        fig = go.Figure()
-        fig.add_trace(
-            go.Candlestick(
-                x=df_filtered.index,
-                open=df_filtered["Open"],
-                high=df_filtered["High"],
-                low=df_filtered["Low"],
-                close=df_filtered["Close"],
-                name=self.selected_ticker,
-            )
+        # Compute averages on full history before slicing so short ranges keep long MAs.
+        averages = calculate_moving_averages(
+            df_ticker_details["Close"], mode=self.ma_mode, windows=SMA_WINDOWS
         )
-        for window, color in zip(SMA_WINDOWS, SMA_COLORS):
-            fig.add_trace(
-                go.Scatter(
-                    x=df_filtered.index,
-                    y=df_filtered[f"SMA{window}"],
-                    mode="lines",
-                    name=f"SMA {window}",
-                    line=dict(width=2, color=color),
-                )
-            )
-        fig.add_trace(
-            go.Scatter(
-                x=df_filtered.index,
-                y=df_filtered["Close"],
-                mode="lines",
-                name="Close Price",
-                line=dict(width=2, color="green"),
-            )
+        if self.details_days is None:
+            df_filtered = df_ticker_details
+        else:
+            max_date = df_ticker_details.index.max()
+            start_date = max_date - pd.Timedelta(days=self.details_days)
+            df_filtered = df_ticker_details[df_ticker_details.index >= start_date]
+        cost = self.portfolio.get_position_cost(self.selected_ticker)
+        avg_price = (
+            cost["average_price"]
+            if cost["shares"] > SHARE_TOLERANCE and cost["average_price"] > 0
+            else None
         )
-        fig.update_layout(margin=dict(t=10, b=10, l=5, r=5), template="plotly_dark")
-        ui.plotly(fig).classes("w-full h-[clamp(320px,55vh,560px)]")
+        ticker_transactions = (
+            self.portfolio.transactions[
+                self.portfolio.transactions["ticker"].eq(self.selected_ticker)
+            ]
+            if not self.portfolio.transactions.empty
+            else pd.DataFrame()
+        )
+        option = build_candlestick_option(
+            df_filtered,
+            averages=averages,
+            transactions=ticker_transactions,
+            avg_price=avg_price,
+        )
+        with card("w-full mb-4"):
+            ui.echart(option).classes("w-full").style(
+                "height: clamp(380px, 60vh, 640px)"
+            )
 
     @ui.refreshable
     def build_transactions_table(self):
@@ -1035,36 +1220,52 @@ class Dashboard:
                     color="blue-grey-9",
                 )
 
+    @ui.refreshable
     def build_main_chart_days_controls(self):
-        with ui.row().classes("w-auto gap-4 mb-4"):
-            ui.select(
-                value=self.main_days,
-                options={30: "30d", 90: "90d", 180: "180d", 365: "1y", 9999: "All"},
-                on_change=lambda e: self._handle_main_chart_days_selection(e.value),
-            ).classes(SELECT_CLASSES)
+        with ui.row().classes("w-auto gap-1 flex-wrap items-center"):
+            for days, label in CHART_RANGE_OPTIONS:
+                is_active = self.main_days == days
+                ui.button(
+                    label,
+                    on_click=lambda d=days: self._handle_main_chart_days_selection(d),
+                    color="primary" if is_active else None,
+                ).props("dense" if is_active else "dense outline").classes("min-w-12")
 
+    @ui.refreshable
     def build_details_chart_days_controls(self):
-        with ui.row().classes("w-auto gap-4 mb-4"):
-            ui.select(
-                value=self.details_days,
-                options={
-                    30: "30d",
-                    90: "90d",
-                    180: "180d",
-                    365: "1y",
-                    1095: "3y",
-                    1826: "5y",
-                },
-                on_change=lambda e: self._handle_details_chart_days_selection(e.value),
-            ).classes(SELECT_CLASSES)
+        with ui.row().classes("w-auto gap-1 flex-wrap items-center"):
+            for days, label in CHART_RANGE_OPTIONS:
+                is_active = self.details_days == days
+                button = ui.button(
+                    label,
+                    on_click=lambda d=days: self._handle_details_chart_days_selection(
+                        d
+                    ),
+                    color="primary" if is_active else None,
+                ).props("dense" if is_active else "dense outline")
+                button.classes("min-w-12")
 
+    @ui.refreshable
+    def build_ma_mode_controls(self):
+        with ui.row().classes("w-auto gap-1 items-center"):
+            for mode in ("SMA", "EMA"):
+                is_active = self.ma_mode == mode
+                ui.button(
+                    mode,
+                    on_click=lambda m=mode: self._handle_ma_mode_selection(m),
+                    color="primary" if is_active else None,
+                ).props("dense" if is_active else "dense outline").classes("min-w-12")
+
+    @ui.refreshable
     def build_chart_mode_controls(self):
-        with ui.row().classes("w-auto gap-4 mb-4"):
-            ui.select(
-                value=self.chart_mode,
-                options={"all": "Całość", "profit": "Zysk / Strata"},
-                on_change=lambda e: self._handle_chart_mode_selection(e.value),
-            ).classes(SELECT_CLASSES)
+        with ui.row().classes("w-auto gap-1 flex-wrap items-center"):
+            for mode, label in PORTFOLIO_CHART_MODES:
+                is_active = self.chart_mode == mode
+                ui.button(
+                    label,
+                    on_click=lambda m=mode: self._handle_chart_mode_selection(m),
+                    color="primary" if is_active else None,
+                ).props("dense" if is_active else "dense outline")
 
     ### ---Helper methods--- ###
 
@@ -1164,25 +1365,48 @@ class Dashboard:
 
     def _handle_main_chart_days_selection(self, days):
         self.main_days = days
+        self.build_main_chart_days_controls.refresh()
         self.build_main_chart.refresh()
 
     def _handle_details_chart_days_selection(self, days):
         self.details_days = days
+        self.build_details_chart_days_controls.refresh()
+        self.build_ticker_details_chart.refresh()
+
+    def _handle_ma_mode_selection(self, mode):
+        self.ma_mode = mode
+        self.build_ma_mode_controls.refresh()
         self.build_ticker_details_chart.refresh()
 
     def _handle_chart_mode_selection(self, mode):
         self.chart_mode = mode
+        self.build_chart_mode_controls.refresh()
         self.build_main_chart.refresh()
 
-    async def _handle_position_click(self, event):
-        ticker = extract_clickable_position_ticker(event.args, self.portfolio.tickers)
-        if ticker is None:
+    def _handle_return_year_change(self, year):
+        if year is None:
             return
+        self.selected_return_year = int(year)
+        self.build_kpi_cards.refresh()
+
+    async def _open_ticker_details(self, ticker):
         self.selected_ticker = ticker
         self.build_ticker_selection_controls.refresh()
         if self.tabs is not None and self.tab_details is not None:
             self.tabs.set_value(self.tab_details)
         await self._handle_ticker_selection(ticker)
+
+    async def _handle_position_click(self, event):
+        ticker = extract_clickable_position_ticker(event.args, self.portfolio.tickers)
+        if ticker is None:
+            return
+        await self._open_ticker_details(ticker)
+
+    async def _handle_donut_click(self, event):
+        ticker = extract_clickable_donut_ticker(event.args, self.portfolio.tickers)
+        if ticker is None:
+            return
+        await self._open_ticker_details(ticker)
 
     async def _handle_ticker_selection(self, ticker):
         self.selected_ticker = ticker
@@ -1552,27 +1776,21 @@ class Dashboard:
                     with ui.element("div").classes("w-full xl:w-96 shrink-0"):
                         self.build_pie_chart()
                 with ui.row().classes(
-                    "w-full flex-col md:flex-row md:flex-nowrap gap-4"
+                    "w-full items-center justify-between gap-3 flex-wrap mb-3"
                 ):
-                    with ui.column().classes(
-                        "flex flex-row md:flex-col gap-2 flex-wrap"
-                    ):
-                        self.build_main_chart_days_controls()
-                        self.build_chart_mode_controls()
-                    with ui.element("div").classes("w-full md:w-auto grow min-w-0"):
-                        self.build_main_chart()
+                    self.build_chart_mode_controls()
+                    self.build_main_chart_days_controls()
+                self.build_main_chart()
 
             with ui.tab_panel(tab_details):
                 with ui.row().classes(
-                    "w-full flex-col md:flex-row md:flex-nowrap gap-4"
+                    "w-full items-center justify-between gap-3 flex-wrap mb-3"
                 ):
-                    with ui.column().classes(
-                        "flex flex-row md:flex-col gap-2 flex-wrap"
-                    ):
+                    with ui.row().classes("items-center gap-3 flex-wrap"):
                         self.build_ticker_selection_controls()
-                        self.build_details_chart_days_controls()
-                    with ui.element("div").classes("w-full md:w-auto grow min-w-0"):
-                        self.build_ticker_details_chart()
+                        self.build_ma_mode_controls()
+                    self.build_details_chart_days_controls()
+                self.build_ticker_details_chart()
                 with ui.row().classes("w-full flex-wrap gap-4"):
                     self.build_best_worst_transactions()
 
